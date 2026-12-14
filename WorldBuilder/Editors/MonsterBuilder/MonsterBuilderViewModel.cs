@@ -133,6 +133,12 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
     [ObservableProperty] private bool _objUseMaterials = true;
     [ObservableProperty] private bool _objFlipV = true;
     [ObservableProperty] private string _objImportSummary = "";
+    [ObservableProperty] private string _motionTableIdText = "";
+    [ObservableProperty] private string _animationIdText = "";
+    [ObservableProperty] private string _newAnimationIdText = "";
+    [ObservableProperty] private string _newMotionTableIdText = "";
+    [ObservableProperty] private IReadOnlyList<MonsterAnimationBlenderBridge.Clip> _animationClips = [];
+    [ObservableProperty] private MonsterAnimationBlenderBridge.Clip? _selectedAnimationClip;
     [ObservableProperty] private string _overallHeight = "1";
     [ObservableProperty] private string _overallWidth = "1";
     [ObservableProperty] private string _headScale = "1";
@@ -160,7 +166,9 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
     internal void Init(Project project) {
         _project = project;
         _dats = project.DatReaderWriter;
-        if (_dats.CanWrite) {
+        _setupIds = null;
+        _portal = null;
+        if (project.CanEditModels) {
             _portal = project.DocumentManager
                 .GetOrCreateDocumentAsync<PortalDatDocument>(PortalDatDocument.DocumentId)
                 .GetAwaiter().GetResult();
@@ -198,7 +206,9 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
         if (_dats == null) { StatusText = "Open a project first."; return; }
         _setupIds ??= _dats.GetAllIdsOfType<Setup>().OrderBy(id => id).ToArray();
         var filter = SetupFilter.Trim();
-        var matches = _setupIds.Where(id => {
+        var ids = _setupIds.Concat(_portal?.GetEntryIds().Where(id => (id & 0xFF000000) == 0x02000000) ?? [])
+            .Distinct().OrderBy(id => id);
+        var matches = ids.Where(id => {
             if (filter.Length == 0) return true;
             var hex = "0x" + id.ToString("X8", CultureInfo.InvariantCulture);
             return hex.Contains(filter, StringComparison.OrdinalIgnoreCase)
@@ -217,7 +227,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
             StatusText = "Enter the donor Setup ID, then Load donor.";
             return;
         }
-        if (!_dats.TryGet<Setup>(id, out var setup) || setup == null) {
+        if (!TryGetProjectRecord<Setup>(id, out var setup) || setup == null) {
             StatusText = $"Donor Setup {MonsterHex(id)} was not found.";
             return;
         }
@@ -225,7 +235,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
         var rows = new ObservableCollection<DonorPartRow>();
         for (int i = 0; i < setup.Parts.Count; i++) {
             uint gfxId = setup.Parts[i];
-            if (!_donorGfx.ContainsKey(gfxId) && _dats.TryGet<GfxObj>(gfxId, out var gfx) && gfx != null)
+            if (!_donorGfx.ContainsKey(gfxId) && TryGetProjectRecord<GfxObj>(gfxId, out var gfx) && gfx != null)
                 _donorGfx[gfxId] = gfx;
             rows.Add(new DonorPartRow {
                 Index = i,
@@ -292,7 +302,8 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
         if (_dats == null) { StatusText = "Open a project first."; return; }
         if (!MonsterIds.TryParse(SetupIdText, out uint id)) { StatusText = "Enter a Setup ID such as 0x02000034."; return; }
         try {
-            _session = MonsterSession.Load(_dats, id);
+            _session = MonsterSession.Load(_dats, id, _portal);
+            ResetAnimationSelection();
             PublishReady = false;
             PublishSummary = "";
             StatusText = $"Loaded Setup {MonsterHex(id)}. Clone it before editing. The source records are not changed.";
@@ -311,6 +322,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
             var gfxIds = _dats.GetAllIdsOfType<GfxObj>().Concat(_portal?.GetEntryIds().Where(id => (id & 0xFF000000) == 0x01000000) ?? []);
             var setupIds = _dats.GetAllIdsOfType<Setup>().Concat(_portal?.GetEntryIds().Where(id => (id & 0xFF000000) == 0x02000000) ?? []);
             _session.CloneNewIds(gfxIds, setupIds);
+            PublishReady = false;
             StatusText = $"Cloned to Setup {_session.Project.WorkingSetup}. Edits stay on the clone.";
             RebuildParts(SelectedPartIndex);
             PreviewRevision++;
@@ -529,7 +541,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
                 UpAxis = upAxis,
                 FitToPart = ObjFitToPart && !ObjIsAssembled,
                 YawDegrees = ParseOr(ObjYawDegrees, 0f),
-                FlipV = ObjFlipV && upAxis == ObjUpAxis.YUp,
+                FlipV = ObjFlipV && (upAxis == ObjUpAxis.YUp || ObjPartImport.UsesBottomOriginTextureV(text)),
                 MaterialSurfaces = materials.Map,
                 DefaultSurface = materials.Default,
             };
@@ -557,7 +569,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
     async Task ImportTexture(bool allParts) {
         if (_session?.WorkingSetup == null) { StatusText = "Load a Setup first."; return; }
         if (!allParts && !TryPart(out _)) return;
-        var file = await PickOpen(allParts ? "Texture for the whole monster" : "Texture for the selected part", "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tga");
+        var file = await PickOpen(allParts ? "Texture for the whole monster" : "Texture for the selected part", "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tga", "*.webp");
         if (file == null) return;
         var path = file.TryGetLocalPath();
         if (path == null) { StatusText = "Pick a file on this computer."; return; }
@@ -585,6 +597,8 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
             ExistingIdsOfType<SurfaceTexture>(0x05000000),
             ExistingIdsOfType<RenderSurface>(0x06000000),
             source: Path.GetFileName(path));
+        if (TexturePixelConverter.HasTransparency(bgra))
+            _session.Surfaces[surface].Type |= SurfaceType.Alpha;
         RememberSessionTextureIds();
         return surface;
     }
@@ -606,7 +620,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
     }
 
     static (byte[] Bgra, int Width, int Height) LoadBgra(string path) {
-        using var image = Image.Load<Rgba32>(path);
+        using var image = WorldBuilder.Services.TextureImportService.ReadImage(path);
         int width = PowerOfTwo(image.Width);
         int height = PowerOfTwo(image.Height);
         if (width != image.Width || height != image.Height)
@@ -642,11 +656,13 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
     /// <c>Kd</c> colour become flat-colour surfaces. Without an MTL, an image with the OBJ's own
     /// name in the same folder is used for everything.
     /// </summary>
-    MaterialResolution ResolveMaterials(IStorageFile file, string objText) {
+    MaterialResolution ResolveMaterials(IStorageFile file, string objText) =>
+        ResolveMaterials(file.TryGetLocalPath(), objText, ObjUseMaterials);
+
+    MaterialResolution ResolveMaterials(string? objPath, string objText, bool readMaterials) {
         var empty = new MaterialResolution([], null, "");
-        if (!ObjUseMaterials || _session == null)
+        if (!readMaterials || _session == null)
             return empty;
-        var objPath = file.TryGetLocalPath();
         if (objPath == null)
             return empty;
         var folder = Path.GetDirectoryName(objPath) ?? "";
@@ -667,9 +683,13 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
                     var imagePath = ResolvePath(mtlFolder, material.DiffuseMap) ?? ResolvePath(folder, Path.GetFileName(material.DiffuseMap));
                     if (imagePath == null) { missing++; notes.Add($"Image '{material.DiffuseMap}' for material '{material.Name}' not found."); }
                     else {
-                        if (!imageSurfaces.TryGetValue(imagePath, out uint surface)) {
+                        string imageKey = imagePath + "|opacity=" + material.Opacity.ToString("R", CultureInfo.InvariantCulture);
+                        if (!imageSurfaces.TryGetValue(imageKey, out uint surface)) {
                             surface = AddTextureFromFile(imagePath);
-                            imageSurfaces[imagePath] = surface;
+                            _session.Surfaces[surface].Translucency = 1f - material.Opacity;
+                            if (_session.Surfaces[surface].Translucency > .0002f)
+                                _session.Surfaces[surface].Type |= SurfaceType.Translucent;
+                            imageSurfaces[imageKey] = surface;
                             textures++;
                         }
                         map[material.Name] = surface;
@@ -729,12 +749,14 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
             0x06000000 => _cachedRenderSurfaceIds,
             _ => throw new ArgumentOutOfRangeException(nameof(range)),
         };
-        if (cache != null)
-            return cache;
-
-        cache = _dats == null
+        cache ??= _dats == null
             ? new HashSet<uint>()
             : _dats.GetAllIdsOfType<T>().ToHashSet();
+        if (_project?.CustomTextures != null) {
+            foreach (var entry in _project.CustomTextures.GetDungeonSurfaces())
+                cache.Add(range == 0x08000000 ? entry.SurfaceGid
+                    : range == 0x05000000 ? entry.SurfaceTextureGid : entry.RenderSurfaceGid);
+        }
         if (_portal != null) {
             foreach (uint id in _portal.GetEntryIds()) {
                 if ((id & 0xFF000000) == range)
@@ -758,29 +780,35 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
         if (!EnsureCloned()) return;
         try {
             var text = await ReadText(file);
-            var upAxis = ResolveUpAxis(text);
-            var materials = ResolveMaterials(file, text);
-            var options = new ObjMonsterImportOptions {
-                UpAxis = upAxis,
-                FitToCreature = ObjFitToCreature,
-                YawDegrees = ParseOr(ObjYawDegrees, 0f),
-                ClearUnmatchedParts = ObjClearUnmatched,
-                Deduplicate = DeduplicateObj,
-                UseGroupNames = ObjUseGroupNames,
-                FlipV = ObjFlipV && upAxis == ObjUpAxis.YUp,
-                MaterialSurfaces = materials.Map,
-                DefaultSurface = materials.Default,
-            };
-            if (!_session.ImportMonsterFromObj(text, options, out var result, out var error) || result == null) {
-                StatusText = error ?? "OBJ import failed.";
-                return;
-            }
-            ObjImportSummary = BuildImportSummary(result) + materials.Note;
-            StatusText = result.Summary() + materials.Note + " Undo reverts the whole import.";
-            RebuildParts(SelectedPartIndex);
-            AfterEdit();
+            ImportWholeObj(text, file.TryGetLocalPath());
         }
         catch (Exception ex) { StatusText = ex.Message; }
+    }
+
+    bool ImportWholeObj(string text, string? objPath) {
+        if (_session == null) return false;
+        var upAxis = ResolveUpAxis(text);
+        var materials = ResolveMaterials(objPath, text, ObjUseMaterials);
+        var options = new ObjMonsterImportOptions {
+            UpAxis = upAxis,
+            FitToCreature = ObjFitToCreature,
+            YawDegrees = ParseOr(ObjYawDegrees, 0f),
+            ClearUnmatchedParts = ObjClearUnmatched,
+            Deduplicate = DeduplicateObj,
+            UseGroupNames = ObjUseGroupNames,
+            FlipV = ObjFlipV && (upAxis == ObjUpAxis.YUp || ObjPartImport.UsesBottomOriginTextureV(text)),
+            MaterialSurfaces = materials.Map,
+            DefaultSurface = materials.Default,
+        };
+        if (!_session.ImportMonsterFromObj(text, options, out var result, out var error) || result == null) {
+            StatusText = error ?? "OBJ import failed.";
+            return false;
+        }
+        ObjImportSummary = BuildImportSummary(result) + materials.Note;
+        StatusText = result.Summary() + materials.Note + " Undo reverts the whole import.";
+        RebuildParts(SelectedPartIndex);
+        AfterEdit();
+        return true;
     }
 
     string BuildImportSummary(ObjMonsterImportResult result) {
@@ -816,8 +844,11 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
         if (_session == null || !TryPart(out int index)) return;
         var file = await PickSave($"part{index}.obj", "*.obj");
         if (file == null) return;
-        await WriteText(file, _session.ExportPartObj(index));
-        StatusText = "Exported the part in GfxObj local space.";
+        try {
+            await MonsterObjPackageExport.ExportAsync(_session, file, _dats, _portal, index);
+            StatusText = "Exported the part with its MTL and texture images. Keep the companion files beside the OBJ.";
+        }
+        catch (Exception ex) { StatusText = "OBJ export failed: " + ex.Message; }
     }
 
     [RelayCommand]
@@ -825,8 +856,112 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
         if (_session == null) return;
         var file = await PickSave("setup.obj", "*.obj");
         if (file == null) return;
-        await WriteText(file, _session.ExportSetupObj());
-        StatusText = "Exported the assembled resting pose. Importing this file back requires Convert from assembled space.";
+        try {
+            await MonsterObjPackageExport.ExportAsync(_session, file, _dats, _portal);
+            StatusText = "Exported the assembled resting pose with its MTL and texture images. Keep the companion files beside the OBJ.";
+        }
+        catch (Exception ex) { StatusText = "OBJ export failed: " + ex.Message; }
+    }
+
+    void ResetAnimationSelection() {
+        MotionTableIdText = _session?.WorkingSetup?.DefaultMtableId is uint id && id != 0 ? MonsterHex(id) : "";
+        AnimationClips = [];
+        SelectedAnimationClip = null;
+        AnimationIdText = NewAnimationIdText = NewMotionTableIdText = "";
+    }
+
+    partial void OnMotionTableIdTextChanged(string value) {
+        AnimationClips = [];
+        SelectedAnimationClip = null;
+    }
+
+    partial void OnSelectedAnimationClipChanged(MonsterAnimationBlenderBridge.Clip? value) {
+        if (value == null) return;
+        AnimationIdText = MonsterHex(value.Id);
+        SuggestAnimationIds();
+    }
+
+    [RelayCommand]
+    private void SuggestAnimationIds() {
+        if (_dats == null || _session == null) { StatusText = "Load a Setup first."; return; }
+        try {
+            var projectIds = _portal?.GetEntryIds() ?? [];
+            uint animation = ObjSingleMeshImporter.AllocateNextId(0x03000000, _dats.GetAllIdsOfType<Animation>().Concat(projectIds));
+            bool reuseTable = MonsterIds.TryParse(MotionTableIdText, out uint table)
+                && _portal?.HasEntry(table) == true && !_dats.ContainsFile(DatArchive.Portal, table);
+            if (!reuseTable)
+                table = ObjSingleMeshImporter.AllocateNextId(0x09000000, _dats.GetAllIdsOfType<MotionTable>().Concat(projectIds));
+            NewAnimationIdText = MonsterHex(animation);
+            NewMotionTableIdText = MonsterHex(table);
+            StatusText = reuseTable
+                ? "A free Animation ID is ready. Import will update the selected project MotionTable."
+                : "Free Animation and MotionTable IDs are ready.";
+        }
+        catch (Exception ex) { StatusText = ex.Message; }
+    }
+
+    [RelayCommand]
+    private void FindAnimationClips() {
+        if (_dats == null || _session == null) { StatusText = "Load a Setup first."; return; }
+        if (!MonsterIds.TryParse(MotionTableIdText, out uint table)) { StatusText = "Enter the donor MotionTable ID."; return; }
+        try {
+            var clips = MonsterAnimationBlenderBridge.ListClips(_dats, _portal, table);
+            SelectedAnimationClip = null;
+            AnimationClips = clips;
+            StatusText = clips.Count == 0 ? "This MotionTable contains no clips." : $"Select one of {clips.Count} clips. ACME will suggest import IDs.";
+        }
+        catch (Exception ex) { StatusText = ex.Message; }
+    }
+
+    [RelayCommand]
+    private async Task ExportBlenderAnimation() {
+        if (_session == null || _dats == null) { StatusText = "Load a Setup first."; return; }
+        if (!MonsterIds.TryParse(MotionTableIdText, out uint motionTableId)) { StatusText = "Enter the donor MotionTable ID."; return; }
+        if (!MonsterIds.TryParse(AnimationIdText, out uint animationId)) { StatusText = "Enter the Animation ID to edit."; return; }
+        var folders = await TopLevel.StorageProvider.OpenFolderPickerAsync(new FolderPickerOpenOptions {
+            Title = "Choose a folder for the Blender animation package", AllowMultiple = false,
+        });
+        string? folder = folders.FirstOrDefault()?.TryGetLocalPath();
+        if (folder == null) return;
+        try {
+            var result = MonsterAnimationBlenderBridge.Export(_session, _dats, _portal, motionTableId, animationId, folder);
+            StatusText = $"Exported {result.Parts} parts and {result.Frames} frames at {result.PreviewFps:0.###} fps to {result.Folder}. Run acme_blender_import.py in an empty Blender file.";
+        }
+        catch (Exception ex) { StatusText = "Blender animation export failed: " + ex.Message; }
+    }
+
+    [RelayCommand]
+    private Task ImportBlenderAnimation() => ImportAnimationFile(false);
+
+    [RelayCommand]
+    private Task ImportSampledPoses() => ImportAnimationFile(true);
+
+    private async Task ImportAnimationFile(bool fitSampledPoses) {
+        if (_session == null || _dats == null || _portal == null) { StatusText = "Load a writable project and Setup first."; return; }
+        if (!MonsterIds.TryParse(MotionTableIdText, out uint sourceMotionTableId)
+            || !MonsterIds.TryParse(AnimationIdText, out uint sourceAnimationId)
+            || !MonsterIds.TryParse(NewAnimationIdText, out uint newAnimationId)
+            || !MonsterIds.TryParse(NewMotionTableIdText, out uint newMotionTableId)) {
+            StatusText = "Enter valid donor and new Animation/MotionTable IDs.";
+            return;
+        }
+        var file = await PickOpen(fitSampledPoses ? "Fit rigid part poses to the donor timeline" : "Import Blender animation", "*.json");
+        string? path = file?.TryGetLocalPath();
+        if (path == null) return;
+        try {
+            var result = MonsterAnimationBlenderBridge.Import(
+                _session, _dats, _portal, sourceMotionTableId, sourceAnimationId,
+                newAnimationId, newMotionTableId, path, fitSampledPoses);
+            SelectedAnimationClip = null;
+            AnimationClips = [];
+            MotionTableIdText = MonsterHex(result.MotionTableId);
+            AnimationIdText = MonsterHex(result.AnimationId);
+            NewMotionTableIdText = MonsterHex(result.MotionTableId);
+            NewAnimationIdText = MonsterHex(result.AnimationId);
+            PublishReady = false;
+            StatusText = $"Imported {result.Frames} frames as {MonsterHex(result.AnimationId)} and updated custom MotionTable {MonsterHex(result.MotionTableId)} ({result.RetargetedReferences} animation references). The working Setup now uses that table; an explicit creature MotionTableId must also point at it before export.";
+        }
+        catch (Exception ex) { StatusText = "Animation import failed. " + ex.Message; }
     }
 
     [RelayCommand]
@@ -849,6 +984,9 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
             await using var stream = await file.OpenReadAsync();
             using var reader = new StreamReader(stream);
             _session = MonsterSession.FromJson(await reader.ReadToEndAsync());
+            ResetAnimationSelection();
+            PublishReady = false;
+            PublishSummary = "";
             SetupIdText = _session.Project.SourceSetup;
             StatusText = "Imported the monster project. Publish is still a separate step.";
             RebuildParts(0);
@@ -861,11 +999,16 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
     private void ReviewPublish() {
         if (_session == null) { StatusText = "Load a Setup first."; return; }
         var report = _session.Validate(SurfaceExists, ExistingIds());
-        PublishSummary = _session.PublishSummary(report);
-        PublishReady = _session.IsCloned && !report.HasFatal && _dats?.CanWrite == true && _portal != null;
+        PublishSummary = _session.PublishSummary(report, _project?.DatMode ?? DatProjectMode.Retail);
+        PublishReady = _session.IsCloned && !report.HasFatal && _project?.CanEditModels == true && _portal != null;
+        if (PublishReady && _project?.DatMode == DatProjectMode.LegacyPreTod) {
+            try { _session.ValidateLegacyExport(); }
+            catch (Exception ex) { PublishReady = false; PublishSummary += "\n\nCannot export: " + ex.Message; }
+        }
         StatusText = PublishReady
             ? "Review the summary, then confirm publish."
-            : report.HasFatal ? "Fix the fatal errors before publishing." : "Clone the monster before publishing.";
+            : report.HasFatal ? "Fix the fatal errors before publishing."
+            : !_session.IsCloned ? "Clone the monster before publishing." : "Review the export error in the summary.";
     }
 
     [RelayCommand]
@@ -875,9 +1018,10 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
             return;
         }
         try {
-            _session.Publish(_portal);
+            _session.Publish(_portal, _project?.DatMode ?? DatProjectMode.Retail);
             PublishReady = false;
-            StatusText = $"Published Setup {_session.Project.WorkingSetup} into the project portal overlay. Export DATs to write client_portal.dat.";
+            string fileName = _project?.DatMode == DatProjectMode.LegacyPreTod ? "portal.dat" : "client_portal.dat";
+            StatusText = $"Published Setup {_session.Project.WorkingSetup} into the project portal overlay. Export DATs to write {fileName}.";
         }
         catch (Exception ex) { StatusText = ex.Message; }
     }
@@ -887,6 +1031,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
         if (_session == null || !_session.CanUndo) return;
         int index = SelectedPartIndex;
         _session.Undo();
+        PublishReady = false;
         RebuildParts(index);
         PreviewRevision++;
         RefreshHistory();
@@ -898,6 +1043,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
         if (_session == null || !_session.CanRedo) return;
         int index = SelectedPartIndex;
         _session.Redo();
+        PublishReady = false;
         RebuildParts(index);
         PreviewRevision++;
         RefreshHistory();
@@ -951,6 +1097,7 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
     }
 
     void AfterEdit() {
+        PublishReady = false;
         LoadSelectedFields();
         RefreshHistory();
         PreviewRevision++;
@@ -1096,7 +1243,13 @@ public partial class MonsterBuilderViewModel : ViewModelBase {
 
     bool SurfaceExists(uint id) =>
         _session?.Surfaces.ContainsKey(id) == true
-        || (_dats != null && _dats.TryGet<Surface>(id, out var surface) && surface != null);
+        || TryGetProjectRecord<Surface>(id, out _);
+
+    bool TryGetProjectRecord<T>(uint id, out T? record) where T : class, IDatRecord, new() {
+        if (_portal?.TryGetEntry<T>(id, out record) == true && record != null) return true;
+        record = null;
+        return _dats != null && _dats.TryGet<T>(id, out record) && record != null;
+    }
 
     string SurfaceLabel(uint id) {
         var name = _session?.TextureName(id);

@@ -19,6 +19,7 @@ using WorldBuilder.Lib;
 using WorldBuilder.Lib.Settings;
 using WorldBuilder.Shared.Documents;
 using WorldBuilder.Shared.Lib;
+using WorldBuilder.Shared.Lib.MonsterBuilder;
 using WorldBuilder.ViewModels;
 
 namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
@@ -58,7 +59,7 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
         private Action? _requestInvalidateViewport;
 
         /// <summary>OBJ import defers GPU uploads until the next frame when the OpenGL context is current.</summary>
-        private (uint GfxId, GfxObj Gfx, uint SetupId, Setup Setup)? _pendingObjImport;
+        private (IReadOnlyList<GfxObj> Meshes, uint SetupId, Setup Setup, string Note)? _pendingObjImport;
 
         /// <summary>Applied on the GL render thread (see <see cref="ProcessPendingPreview"/>).</summary>
         private uint? _pendingPreviewSetupId;
@@ -81,6 +82,11 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
 
         /// <summary>Portal Surface DID for imported mesh polygons (reuse a retail material).</summary>
         [ObservableProperty] private string _importSurfaceDidText = "0x08000001";
+
+        [ObservableProperty] private int _objAxisIndex;
+        [ObservableProperty] private bool _convertTextureV = true;
+        [ObservableProperty] private bool _objCollision = true;
+        [ObservableProperty] private bool _replaceMissingSurfaces;
 
         private float _rotationAngleY = 0f;
         private float _rotationAngleX = 0f;
@@ -107,13 +113,15 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
 
             _camera = new PerspectiveCamera(new Vector3(0, 0, 10), new WorldBuilderSettings());
             IsReadOnlyProject = !_dats.CanWrite;
-            CanImport = _dats.CanWrite;
 
             var project = ProjectManager.Instance.CurrentProject;
-            if (project != null && _dats.CanWrite) {
-                _portalDoc = project.DocumentManager.GetOrCreateDocumentAsync<PortalDatDocument>(PortalDatDocument.DocumentId).Result;
-            }
+            // Legacy base DATs remain read-only, but Monster Builder publishes
+            // supported models into the project's document overlay.
+            _portalDoc = project?.CanEditModels == true
+                ? project.DocumentManager.GetOrCreateDocumentAsync<PortalDatDocument>(PortalDatDocument.DocumentId).Result
+                : null;
 
+            CanImport = _portalDoc != null;
             var portalSetup = _portalDoc != null
                 ? _portalDoc.GetEntryIds().Where(id => (id & 0xFF000000) == 0x02000000)
                 : Enumerable.Empty<uint>();
@@ -221,6 +229,11 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
             Load();
         }
 
+        private T? GetProjectRecord<T>(uint id) where T : class, IDatRecord, new() {
+            if (_portalDoc?.TryGetEntry<T>(id, out var edited) == true && edited != null) return edited;
+            return _dats.TryGet<T>(id, out var record) ? record : null;
+        }
+
         [RelayCommand]
         private async Task ExportObjAsync() {
             Status = "";
@@ -253,22 +266,20 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
                 return;
 
             try {
-                await using var stream = await file.OpenWriteAsync();
-                using var writer = new StreamWriter(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+                using var writer = new StringWriter();
                 if (isSetup) {
-                    if (!WavefrontMeshExport.TryWriteSetup(_dats, id, writer, out var err))
-                        Status = err ?? "Export failed";
-                    else
-                        Status = $"Exported Setup 0x{id:X8}";
+                    var setup = GetProjectRecord<Setup>(id) ?? throw new InvalidDataException("Setup not found.");
+                    WavefrontMeshExport.WriteSetupParts(setup, GetProjectRecord<GfxObj>, writer);
                 }
                 else {
-                    if (!_dats.TryGet<GfxObj>(id, out var gfx) || gfx == null)
-                        Status = "GfxObj not found";
-                    else {
-                        WavefrontMeshExport.WriteGfxObj(gfx, id, writer);
-                        Status = $"Exported GfxObj 0x{id:X8}";
-                    }
+                    var gfx = GetProjectRecord<GfxObj>(id) ?? throw new InvalidDataException("GfxObj not found.");
+                    WavefrontMeshExport.WriteGfxObj(gfx, id, writer);
                 }
+                await using var stream = await file.OpenWriteAsync();
+                if (stream.CanSeek) stream.SetLength(0);
+                await using var output = new StreamWriter(stream, new UTF8Encoding(false));
+                await output.WriteAsync(writer.ToString());
+                Status = $"Exported 0x{id:X8}";
             }
             catch (Exception ex) {
                 Status = ex.Message;
@@ -282,20 +293,12 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
                 Status = "DATs not loaded";
                 return;
             }
-            if (!_dats.CanWrite) {
-                Status = "Legacy pre-ToD object debug is view-only. Import is disabled.";
-                return;
-            }
             if (_portalDoc == null) {
                 Status = "No portal document";
                 return;
             }
             if (!TryParseSurfaceDid(ImportSurfaceDidText, out var surfaceDid)) {
                 Status = "Invalid Surface DID (hex with 0x or decimal)";
-                return;
-            }
-            if (!_dats.TryGet<Surface>(surfaceDid, out var s) || s == null) {
-                Status = $"Surface 0x{surfaceDid:X8} not found in portal";
                 return;
             }
 
@@ -328,26 +331,19 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
                 return;
             }
 
-            var existingGfx = _dats.GetAllIdsOfType<GfxObj>()
-                .Concat(_portalDoc.GetEntryIds().Where(id => (id & 0xFF000000) == 0x01000000));
-            var existingSetup = _dats.GetAllIdsOfType<Setup>()
-                .Concat(_portalDoc.GetEntryIds().Where(id => (id & 0xFF000000) == 0x02000000));
-            var gfxId = ObjSingleMeshImporter.AllocateNextId(0x01000000, existingGfx);
-            var setupId = ObjSingleMeshImporter.AllocateNextId(0x02000000, existingSetup);
-
-            if (!ObjSingleMeshImporter.TryBuild(objText, surfaceDid, gfxId, setupId, out var gfx, out var setup, out var buildErr)) {
-                Status = buildErr ?? "Import build failed";
-                return;
+            try {
+                ObjUpAxis? axis = ObjAxisIndex switch { 1 => ObjUpAxis.YUp, 2 => ObjUpAxis.ZUp, _ => null };
+                var (meshes, setup, replaced, projected) = ObjSingleMeshImporter.ImportToProject(objText, surfaceDid, _dats, _portalDoc,
+                    axis, ConvertTextureV, ObjCollision, ReplaceMissingSurfaces);
+                var note = projected > 0 ? $" Generated {projected} planar UVs." : "";
+                if (replaced.Count > 0)
+                    note += $" Replaced {replaced.Count} missing surfaces with 0x{surfaceDid:X8}.";
+                // The GL context is only current during composition.
+                _pendingObjImport = (meshes, setup.Id, setup, note);
+                _requestInvalidateViewport?.Invoke();
+                Status = "Finishing GPU upload.";
             }
-
-            _portalDoc.SetEntry<GfxObj>(gfxId, gfx!);
-            _portalDoc.SetEntry<Setup>(setupId, setup!);
-
-            // RegisterGfxObj uploads textures; that requires the OpenGL context, which is only current during
-            // composition render — not on the async continuation thread after await.
-            _pendingObjImport = (gfxId, gfx!, setupId, setup!);
-            _requestInvalidateViewport?.Invoke();
-            Status = "Finishing GPU upload…";
+            catch (Exception ex) { Status = ex.Message; }
         }
 
         private void ProcessPendingObjImport() {
@@ -357,10 +353,10 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
             _pendingObjImport = null;
 
             try {
-                _objectManager.RegisterGfxObj(p.GfxId, p.Gfx);
+                foreach (var mesh in p.Meshes) _objectManager.RegisterGfxObj(mesh.Id, mesh);
                 _objectManager.RegisterSetup(p.SetupId, p.Setup);
 
-                _gfxObjIds = _gfxObjIds.Append(p.GfxId).Distinct().OrderBy(id => id);
+                _gfxObjIds = _gfxObjIds.Concat(p.Meshes.Select(mesh => mesh.Id)).Distinct().OrderBy(id => id);
                 _setupIds = _setupIds.Append(p.SetupId).Distinct().OrderBy(id => id);
                 OnSearchTextChanged(SearchText);
 
@@ -375,7 +371,8 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
 
                 ObjectIdText = "0x" + p.SetupId.ToString("X8");
                 ApplyLoadedObject(p.SetupId, true);
-                Status = $"Imported Setup 0x{p.SetupId:X8} (GfxObj 0x{p.GfxId:X8})";
+                var parts = p.Meshes.Count == 1 ? $"GfxObj 0x{p.Meshes[0].Id:X8}" : $"{p.Meshes.Count} mesh parts";
+                Status = $"Added Setup 0x{p.SetupId:X8} with {parts}. {p.Meshes.Sum(mesh => mesh.Polygons.Count)} triangles, {p.Meshes.SelectMany(mesh => mesh.Surfaces).Distinct().Count()} surfaces.{p.Note} Use Export DATs to write the files.";
             }
             catch (Exception ex) {
                 Status = ex.Message;
@@ -484,7 +481,6 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
             ProcessPendingDirectLoad();
             ProcessPendingPreview();
             ProcessPendingObjImport();
-            if (_renderData == null) return;
 
             var gl = _gl;
             gl.FrontFace(FrontFaceDirection.CW);
@@ -497,6 +493,7 @@ namespace WorldBuilder.Editors.ObjectDebug.ViewModels {
             gl.ClearColor(0.1f, 0.1f, 0.1f, 1f);
             gl.ClearDepth(1f);
             gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
+            if (_renderData == null) return;
 
             // Use PerspectiveCamera directly — matches the proven Heritage preview approach
             // and the landscape renderer's left-handed convention with -Z worldUp.

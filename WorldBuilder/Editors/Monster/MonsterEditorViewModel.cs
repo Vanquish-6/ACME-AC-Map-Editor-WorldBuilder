@@ -911,7 +911,7 @@ namespace WorldBuilder.Editors.Monster {
                 AllowMultiple = false,
                 FileTypeFilter = new[] {
                     new FilePickerFileType("Image Files") {
-                        Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp" }
+                        Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tga", "*.webp" }
                     }
                 }
             });
@@ -965,7 +965,9 @@ namespace WorldBuilder.Editors.Monster {
             };
 
             var stack = new StackPanel { Margin = new Thickness(20) };
-            stack.Children.Add(new TextBlock { Text = "Enter RenderSurface ID to replace (e.g., 0x05003305):" });
+            stack.Children.Add(new TextBlock { Text = _dats?.Mode == DatProjectMode.LegacyPreTod
+                ? "Enter a DM texture (0x05…) or RGB image (0x06…) ID."
+                : "Enter an image ID starting with 0x06." });
             var textBox = new TextBox { Margin = new Thickness(0, 10, 0, 10) };
             stack.Children.Add(textBox);
 
@@ -997,7 +999,7 @@ namespace WorldBuilder.Editors.Monster {
                 AllowMultiple = false,
                 FileTypeFilter = new[] {
                     new FilePickerFileType("Image Files") {
-                        Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp" }
+                        Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tga", "*.webp" }
                     }
                 }
             });

@@ -79,7 +79,9 @@ namespace WorldBuilder.Views {
                     if (point.HasValue) {
                         var scaling = topLevel.RenderScaling;
                         _visual.SendHandlerMessage(new PositionMessage {
-                            Position = new PixelPoint((int)(point.Value.X * scaling), (int)(point.Value.Y * scaling))
+                            Position = new PixelPoint((int)(point.Value.X * scaling), (int)(point.Value.Y * scaling)),
+                            LogicalSize = _viewport.Bounds.Size,
+                            Scaling = scaling,
                         });
                     }
                 }
@@ -363,6 +365,8 @@ namespace WorldBuilder.Views {
             internal IGlContext? _gl;
             private PixelSize _lastSize;
             private PixelPoint _screenPosition = new PixelPoint(-1, -1);
+            private Size _logicalSize;
+            private double _scaling = 1.0;
 
             private AvaloniaInputState _inputState => _parent.InputState;
             private readonly Base3DView _parent;
@@ -392,11 +396,12 @@ namespace WorldBuilder.Views {
 
                         // Calculate control size in physical pixels from the viewport's logical size.
                         // Use ceiling so fractional DPI/layout values don't leave unrendered right/bottom strips.
-                        var topLevel = TopLevel.GetTopLevel(_parent);
-                        var scaling = topLevel?.RenderScaling ?? 1.0;
-                        var viewportBounds = _parent._viewport?.Bounds ?? bounds;
-                        var logicalWidth = Math.Max(1.0, viewportBounds.Width);
-                        var logicalHeight = Math.Max(1.0, viewportBounds.Height);
+                        // Layout belongs to the UI thread. Consume the dimensions
+                        // delivered with the position instead of reading controls
+                        // from Avalonia's composition/render callback.
+                        var scaling = _scaling;
+                        var logicalWidth = Math.Max(1.0, _logicalSize.Width > 0 ? _logicalSize.Width : bounds.Width);
+                        var logicalHeight = Math.Max(1.0, _logicalSize.Height > 0 ? _logicalSize.Height : bounds.Height);
                         var controlSize = new PixelSize(
                             Math.Max(1, (int)Math.Ceiling(logicalWidth * scaling)),
                             Math.Max(1, (int)Math.Ceiling(logicalHeight * scaling))
@@ -555,6 +560,8 @@ namespace WorldBuilder.Views {
                 }
                 else if (message is PositionMessage posMsg) {
                     _screenPosition = posMsg.Position;
+                    _logicalSize = posMsg.LogicalSize;
+                    _scaling = posMsg.Scaling;
                 }
                 base.OnMessage(message);
             }
@@ -587,6 +594,8 @@ namespace WorldBuilder.Views {
 
         public class PositionMessage {
             public PixelPoint Position { get; set; }
+            public Size LogicalSize { get; set; }
+            public double Scaling { get; set; } = 1.0;
         }
     }
 }

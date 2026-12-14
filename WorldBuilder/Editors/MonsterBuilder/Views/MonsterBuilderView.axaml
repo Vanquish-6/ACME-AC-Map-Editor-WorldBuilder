@@ -115,7 +115,7 @@
                     <Button Classes="tool" Content="Use donor mesh on selected part" Command="{Binding UseDonorMeshCommand}" HorizontalAlignment="Left" />
 
                     <TextBlock Text="Import a model (OBJ)" Foreground="#f0e8ff" FontWeight="SemiBold" />
-                    <TextBlock Classes="hint" Text="Whole monster: load the creature whose skeleton and animations you want, then pick an OBJ of the new body. It is scaled to the creature, and every triangle is split onto the part whose old mesh is nearest, so it animates. Name groups head, torso, hand_l, part3, or a part label to place them yourself." />
+                    <TextBlock Classes="hint" Text="Whole monster: load the creature whose parts and animations you want, then pick an OBJ of the new body. It is scaled to the creature, and triangles are assigned to the nearest original part. Review the part placement here and movement in game. Name groups head, torso, hand_l, part3, or a part label to place them yourself." />
                     <TextBlock Classes="hint" Text="Up axis" />
                     <ComboBox ItemsSource="{Binding ObjUpAxisNames}" SelectedItem="{Binding ObjUpAxisName}" HorizontalAlignment="Stretch" />
                     <CheckBox Content="Fit to the creature's height and stand it on the floor" IsChecked="{Binding ObjFitToCreature}" />
@@ -136,6 +136,29 @@
                         <Button Classes="tool" Content="Export part OBJ" Command="{Binding ExportPartObjCommand}" Margin="0,0,4,4" />
                         <Button Classes="tool" Content="Export assembled OBJ" Command="{Binding ExportAssembledObjCommand}" Margin="0,0,4,4" />
                     </WrapPanel>
+
+                    <Expander Header="Animate in Blender or import poses" IsExpanded="False">
+                        <StackPanel Spacing="7">
+                            <TextBlock Classes="hint" Text="Choose a clip from the loaded creature’s MotionTable or enter an Animation ID. Selecting a clip also suggests import IDs." />
+                            <TextBlock Classes="hint" Text="Donor MotionTable ID" />
+                            <TextBox Text="{Binding MotionTableIdText}" Watermark="0x090000BD" />
+                            <Button Classes="tool" Content="Find clips in this table" Command="{Binding FindAnimationClipsCommand}" HorizontalAlignment="Left" />
+                            <ComboBox ItemsSource="{Binding AnimationClips}" SelectedItem="{Binding SelectedAnimationClip}" PlaceholderText="Select a donor clip" HorizontalAlignment="Stretch" />
+                            <TextBlock Classes="hint" Text="Animation ID to edit" />
+                            <TextBox Text="{Binding AnimationIdText}" Watermark="0x0300086B" />
+                            <Button Classes="tool" Content="Export animation package for Blender" Command="{Binding ExportBlenderAnimationCommand}" HorizontalAlignment="Left" />
+                            <TextBlock Classes="hint" Text="Use an empty Blender file. Keep parts under AC_ROOT_MOTION at their original scales. Changing clip length scales event timing and playback ranges." />
+                            <Button Classes="tool" Content="Suggest import IDs" Command="{Binding SuggestAnimationIdsCommand}" HorizontalAlignment="Left" />
+                            <TextBlock Classes="hint" Text="Destination Animation ID (0x03...)" />
+                            <TextBox Text="{Binding NewAnimationIdText}" />
+                            <TextBlock Classes="hint" Text="Destination MotionTable ID (0x09...)" />
+                            <TextBox Text="{Binding NewMotionTableIdText}" />
+                            <TextBlock Classes="hint" Text="Matching source and destination IDs update that project record in place. Original DAT records are protected." />
+                            <Button Classes="tool" Content="Import acme_animation_out.json" Command="{Binding ImportBlenderAnimationCommand}" HorizontalAlignment="Left" />
+                            <Button Classes="tool" Content="Fit sampled poses to donor timing" Command="{Binding ImportSampledPosesCommand}" HorizontalAlignment="Left" />
+                            <TextBlock Classes="hint" Text="For sampled JSON, supply frames with one XYZ origin and XYZW orientation per part in Setup order. ACME interpolates to the donor’s frame count and keeps its root motion and events." />
+                        </StackPanel>
+                    </Expander>
 
                     <TextBlock Text="Retexture" Foreground="#f0e8ff" FontWeight="SemiBold" />
                     <TextBlock Classes="hint" Text="Bring in your own PNG (one unwrapped image that the model's UVs map onto). It becomes a new AC surface, shows in the preview at once, and is written with the monster on publish." />

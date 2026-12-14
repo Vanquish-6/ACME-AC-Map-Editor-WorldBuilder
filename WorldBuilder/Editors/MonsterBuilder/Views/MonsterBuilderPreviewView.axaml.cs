@@ -9,6 +9,9 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
 using System.Reflection;
+using System.Collections.Concurrent;
+using System.Threading;
+using Avalonia.Threading;
 using WorldBuilder.Editors.Landscape;
 using WorldBuilder.Lib;
 using WorldBuilder.Shared.Lib;
@@ -48,6 +51,12 @@ public partial class MonsterBuilderPreviewView : Base3DView {
 
     MonsterBuilderViewModel? _watched;
     PreviewFrame? _frame;
+    MonsterSession? _capturedSession;
+    MonsterPreviewAssets? _capturedAssets;
+    int _capturedRevision = -1;
+    int _assetGeneration;
+    IDatReaderWriter? _previewDats;
+    readonly ConcurrentQueue<(float OrbitX, float OrbitY, float PanX, float PanY, float Zoom)> _cameraInput = new();
 
     public MonsterBuilderPreviewView() {
         InitializeComponent();
@@ -81,15 +90,24 @@ public partial class MonsterBuilderPreviewView : Base3DView {
     }
 
     void CaptureFrame() {
+        Dispatcher.UIThread.VerifyAccess();
         var vm = _watched;
         if (vm?.Session?.WorkingSetup == null) {
-            _frame = null;
+            _capturedSession = null;
+            _capturedAssets = null;
+            Volatile.Write(ref _frame, null);
             return;
         }
         var session = vm.Session;
-        _frame = new PreviewFrame {
-            Setup = session.WorkingSetup,
-            Gfx = session.GfxById,
+        if (!ReferenceEquals(session, _capturedSession) || vm.PreviewRevision != _capturedRevision) {
+            _capturedAssets = MonsterPreviewAssets.Capture(session);
+            _capturedSession = session;
+            _capturedRevision = vm.PreviewRevision;
+            _assetGeneration++;
+        }
+        Volatile.Write(ref _previewDats, ProjectManager.Instance.CurrentProject?.DatReaderWriter);
+        Volatile.Write(ref _frame, new PreviewFrame {
+            Assets = _capturedAssets!,
             Hidden = session.Project.Parts.Where(part => part.Hidden).Select(part => part.Index).ToHashSet(),
             SelectedPart = vm.SelectedPartIndex,
             ShowSolid = vm.ShowSolid,
@@ -98,22 +116,17 @@ public partial class MonsterBuilderPreviewView : Base3DView {
             ShowBounds = vm.ShowBounds,
             ShowOrigins = vm.ShowOrigins,
             ShowHierarchy = vm.ShowHierarchy,
-            Revision = vm.PreviewRevision,
+            Revision = _assetGeneration,
             CameraRequest = vm.CameraRequest,
             CameraPreset = vm.CameraPreset ?? "",
-        };
+        });
     }
 
     void InitializeComponent() => AvaloniaXamlLoader.Load(this);
 
     protected override void OnGlInit(GL gl, PixelSize canvasSize) {
-        var dats = ProjectManager.Instance.CurrentProject?.DatReaderWriter;
-        if (dats == null || Renderer == null) return;
         _gl = gl;
-        _meshes = new StaticObjectManager(Renderer, dats) {
-            // Textures created in the builder live only in the session until publish.
-            RecordOverlay = (type, id) => _watched?.Session?.TryGetTextureRecord(type, id),
-        };
+        if (Renderer == null) return;
         var assembly = typeof(GameScene).Assembly;
         _lines = Renderer.GraphicsDevice.CreateShader(
             "MonsterBuilderLines",
@@ -139,6 +152,10 @@ public partial class MonsterBuilderPreviewView : Base3DView {
         }
         _linesVertexCount = 0;
         _soupVertexCount = 0;
+        _uploaded.Clear();
+        _revision = -1;
+        _renderCacheKey = int.MinValue;
+        _cameraRequest = -1;
         _lines?.Dispose();
         _lines = null;
     }
@@ -186,28 +203,34 @@ public partial class MonsterBuilderPreviewView : Base3DView {
         float dy = (float)(point.Position.Y - _lastPoint.Value.Position.Y);
         _lastPoint = point;
         if (_orbit) {
-            _yaw += dx * 0.01f;
-            _pitch = Math.Clamp(_pitch - dy * 0.01f, -1.2f, 1.2f);
+            _cameraInput.Enqueue((dx, dy, 0, 0, 0));
             InvalidateVisual();
         }
         else if (_pan) {
-            _target += new Vector3(-dx, dy, 0) * _distance * _zoom * 0.002f;
+            _cameraInput.Enqueue((0, 0, dx, dy, 0));
             InvalidateVisual();
         }
     }
 
     protected override void OnGlPointerWheelChanged(PointerWheelEventArgs e) {
-        _zoom = Math.Clamp(_zoom - (float)e.Delta.Y * 0.08f, 0.15f, 12f);
+        _cameraInput.Enqueue((0, 0, 0, 0, (float)e.Delta.Y));
         InvalidateVisual();
     }
 
     protected override void OnGlRender(double frameTime) {
-        if (_gl == null || _meshes == null || _camera == null || Renderer == null) return;
-        var vm = _frame;
+        if (_gl == null || _camera == null || Renderer == null) return;
+        var vm = Volatile.Read(ref _frame);
         if (vm?.Setup == null) {
             _gl.ClearColor(0.08f, 0.07f, 0.1f, 1f);
             _gl.Clear(ClearBufferMask.ColorBufferBit | ClearBufferMask.DepthBufferBit);
             return;
+        }
+        // Meshes and texture lookup must use this same captured asset generation.
+        // Do not close the overlay callback over the view model or latest frame.
+        if (_meshes == null) {
+            var dats = Volatile.Read(ref _previewDats);
+            if (dats == null) return;
+            _meshes = new StaticObjectManager(Renderer, dats);
         }
 
         ApplyCameraRequest(vm);
@@ -217,6 +240,12 @@ public partial class MonsterBuilderPreviewView : Base3DView {
         var hidden = vm.Hidden;
         _distance = _cachedDistance;
         var frame = _centerFrame;
+        while (_cameraInput.TryDequeue(out var input)) {
+            _yaw += input.OrbitX * 0.01f;
+            _pitch = Math.Clamp(_pitch - input.OrbitY * 0.01f, -1.2f, 1.2f);
+            _target += new Vector3(-input.PanX, input.PanY, 0) * _distance * _zoom * 0.002f;
+            _zoom = Math.Clamp(_zoom - input.Zoom * 0.08f, 0.15f, 12f);
+        }
 
         float dist = _distance * _zoom;
         var offset = new Vector3(
@@ -276,6 +305,7 @@ public partial class MonsterBuilderPreviewView : Base3DView {
         foreach (uint id in _uploaded)
             _meshes.DropRenderData(id);
         _uploaded.Clear();
+        _meshes.RecordOverlay = vm.Assets.TryGetTextureRecord;
         foreach (var gfx in vm.Gfx.Values) {
             _meshes.RegisterGfxObj(gfx.Id, gfx);
             _uploaded.Add(gfx.Id);
@@ -516,8 +546,9 @@ public partial class MonsterBuilderPreviewView : Base3DView {
     }
 
     sealed class PreviewFrame {
-        public Acme.Dat.Setup? Setup;
-        public Dictionary<uint, Acme.Dat.GfxObj> Gfx = [];
+        public required MonsterPreviewAssets Assets;
+        public Acme.Dat.Setup Setup => Assets.Setup;
+        public IReadOnlyDictionary<uint, Acme.Dat.GfxObj> Gfx => Assets.Gfx;
         public HashSet<int> Hidden = [];
         public int SelectedPart = -1;
         public bool ShowSolid = true;

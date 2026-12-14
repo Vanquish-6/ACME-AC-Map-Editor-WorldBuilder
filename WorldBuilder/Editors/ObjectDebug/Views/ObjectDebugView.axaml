@@ -32,18 +32,32 @@
                         Orientation="Horizontal"
                         Spacing="5"
                         IsVisible="{Binding CanImport}">
-                        <TextBlock VerticalAlignment="Center" Text="Surface DID" />
+                        <TextBlock VerticalAlignment="Center" Text="Fallback Surface DID" />
                         <TextBox
                             Width="200"
                             Text="{Binding ImportSurfaceDidText}"
                             Watermark="0x08000001 (portal Surface)" />
                     </StackPanel>
+                    <CheckBox IsVisible="{Binding CanImport}" Content="Use fallback for missing surfaces"
+                              IsChecked="{Binding ReplaceMissingSurfaces}"
+                              ToolTip.Tip="Use the fallback Surface DID for materials missing from this era. Keep all matching surfaces." />
+                    <StackPanel IsVisible="{Binding CanImport}" Orientation="Horizontal" Spacing="8">
+                        <ComboBox SelectedIndex="{Binding ObjAxisIndex}" Width="125">
+                            <ComboBoxItem Content="Auto axis" />
+                            <ComboBoxItem Content="Y up" />
+                            <ComboBoxItem Content="Z up" />
+                        </ComboBox>
+                        <CheckBox Content="Convert V" IsChecked="{Binding ConvertTextureV}"
+                                  ToolTip.Tip="Flip V for Y-up models and bottom-origin ACME texture packages." />
+                        <CheckBox Content="Collision" IsChecked="{Binding ObjCollision}"
+                                  ToolTip.Tip="Use the imported triangles for collision. Clear for decorative objects." />
+                    </StackPanel>
                     <TextBlock
                         IsVisible="{Binding IsReadOnlyProject}"
                         Foreground="#c7b97a"
-                        Text="Legacy pre-ToD object debug is view-only. Loading and OBJ export work; import is disabled."
+                        Text="The base DAT stays read-only. Imports create new project records."
                         TextWrapping="Wrap" />
-                    <TextBlock Foreground="Red" Text="{Binding Status}" TextWrapping="Wrap" />
+                    <TextBlock MaxWidth="405" Text="{Binding Status}" TextWrapping="Wrap" />
                 </StackPanel>
 
                 <TextBox
