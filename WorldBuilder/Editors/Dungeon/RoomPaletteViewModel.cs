@@ -92,6 +92,8 @@ namespace WorldBuilder.Editors.Dungeon {
 
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(RoomsToShow))]
+        [NotifyPropertyChangedFor(nameof(ShowPrefabList))]
+        [NotifyPropertyChangedFor(nameof(CanResetPieceFilters))]
         private ObservableCollection<PrefabListEntry> _prefabEntries = new();
 
         [ObservableProperty]
@@ -132,20 +134,16 @@ namespace WorldBuilder.Editors.Dungeon {
         /// Small, commonly used rooms for building a dungeon by hand from an empty landblock.
         /// </summary>
         public void PrepareFromScratch() {
+            _suppressPrefabFilter = true;
             ShowFavoritePrefabsMode = false;
             ShowCatalogMode = true;
-            _suppressPrefabFilter = true;
+            SearchText = "";
+            SelectedPrefab = null;
             ShowCompatibleOnly = false;
             CatalogCategory = _kits.TryGetValue("Starter kit", out var kit) ? kit.Style : "Starter kit";
-            if (_kits.TryGetValue(CatalogCategory, out var selected))
-                StarterKitHint = selected.Hint
-                    ?? "Click a hallway to start. Yellow doorway only lists rooms that used that door in retail.";
-            _activeOpenPortals = new List<(ushort, ushort, ushort)>();
+            _activeOpenPortals = new();
             _suppressPrefabFilter = false;
             ApplyPrefabFilter();
-            StatusText = PrefabEntries.Count > 0
-                ? "Click a hallway to place the first room"
-                : "Loading rooms…";
         }
 
         /// <summary>
@@ -156,7 +154,7 @@ namespace WorldBuilder.Editors.Dungeon {
             if (!string.IsNullOrEmpty(CatalogCategory) && _kits.ContainsKey(CatalogCategory))
                 return;
             if (CatalogCategory == "Starter kit")
-                CatalogCategory = "All";
+                CatalogCategory = "All pieces";
         }
 
         private static bool IsStarterKitPiece(DungeonPrefab p) =>
@@ -185,7 +183,7 @@ namespace WorldBuilder.Editors.Dungeon {
         private Dictionary<string, DungeonBuildKit> _kits = new(StringComparer.OrdinalIgnoreCase);
 
         public ObservableCollection<string> CatalogCategories { get; } = new() {
-            "Sewer", "Cave", "Crypt", "All pieces", "Hallway", "Corner", "T-Junction", "Hub", "Dead End", "Chamber", "Full Dungeon"
+            "Starter kit", "All pieces", "Hallway", "Corner", "T-Junction", "Hub", "Dead End", "Chamber", "Full Dungeon"
         };
         public bool IsStarterKitMode => !string.IsNullOrEmpty(CatalogCategory) && _kits.ContainsKey(CatalogCategory);
         public bool ShowPieceSearch => !IsStarterKitMode || ShowFavoritePrefabsMode;
@@ -193,7 +191,8 @@ namespace WorldBuilder.Editors.Dungeon {
             ? "Favorites"
             : $"Favorites ({_favoritePrefabSignatures.Count})";
         public bool HasCompatiblePrefabs => PrefabEntries.Any(e => e.IsCompatible);
-        public bool ShowFullKitButton => IsStarterKitMode && ShowCompatibleOnly;
+        public bool ShowFullKitButton => IsStarterKitMode && ShowCompatibleOnly && _activeOpenPortals.Count > 0;
+        public bool CanResetPieceFilters => PrefabEntries.Count == 0 && _allPrefabs.Count > 0;
         [ObservableProperty]
         [NotifyPropertyChangedFor(nameof(ShowFullKitButton))]
         private bool _showCompatibleOnly;
@@ -208,36 +207,112 @@ namespace WorldBuilder.Editors.Dungeon {
         [ObservableProperty] private int _maxPortals = 99;
 
         public event EventHandler<RoomEntry>? RoomSelected;
+        public event Action<PortalCompatibilityIndex>? CatalogBuilt;
 
         public RoomPaletteViewModel(IDatReaderWriter dats) {
             _dats = dats;
         }
 
-        /// <summary>
-        /// Load room palette entries. Prefers the knowledge catalog so we do not decode
-        /// every Environment in portal.dat (each file now has every CellStruct).
-        /// </summary>
-        public async Task LoadRoomsAsync() {
-            var (rooms, fromKnowledge) = await Task.Run(LoadRoomCatalog);
+        // All entry points (dock, New and Generate) share the first scan, including
+        // the piece and blueprint catalog. The analysis report is optional and
+        // only produced by Build > Rebuild room catalog.
+        private Task? _catalogLoad;
 
-            _allRooms = rooms;
-            IsLoaded = true;
-            StatusText = "Loading rooms…";
+        public Task LoadRoomsAsync() => _catalogLoad ??= LoadCatalogAsync(reload: false);
 
-            LoadFavorites();
-            ApplyFavoritesToRooms();
+        public Task ReloadCatalogAsync() => _catalogLoad is { IsCompleted: false }
+            ? _catalogLoad
+            : _catalogLoad = LoadCatalogAsync(reload: true);
 
-            if (!fromKnowledge)
-                _ = Task.Run(() => PopulateDefaultSurfaces(rooms));
-            else
-                FillMissingSurfacesWithFallback(rooms);
-            LoadPrefabEntries();
+        private async Task LoadCatalogAsync(bool reload) {
+            IsBuildingKnowledgeBase = true;
+            BuildingMessage = "Reading the room catalog…";
+            IsLoaded = false;
+            try {
+                var kb = await Task.Run(() => DungeonKnowledgeBuilder.LoadCached(_dats));
+                if (kb == null) {
+                    // The full scan can take minutes. Make real single-room pieces
+                    // usable immediately, without waiting on the landblock scan.
+                    BuildingMessage = "Preparing starter rooms…";
+                    try {
+                        var (starterRooms, starterPieces) = await Task.Run(() => {
+                            var (entries, _) = LoadRoomCatalog(null);
+                            return (entries, MakeStarterPieces(entries));
+                        });
+                        _allRooms = starterRooms;
+                        LoadPrefabEntries(starterPieces, new());
+                    }
+                    catch (Exception ex) {
+                        Console.WriteLine($"[RoomPalette] Could not prepare starter rooms: {ex}");
+                    }
+                    BuildingMessage = _allPrefabs.Count > 0
+                        ? "Finding blueprints and matching doorways. You can use the pieces below during the scan."
+                        : "Finding pieces and blueprints in the project DATs…";
+                    kb = await Task.Run(() => DungeonKnowledgeBuilder.Build(_dats));
+                }
+                BuildingMessage = "Preparing pieces and matching doorways…";
+                var (rooms, index, kits, pieces) = await Task.Run(() => {
+                    var (entries, fromKnowledge) = LoadRoomCatalog(kb);
+                    if (fromKnowledge) FillMissingSurfacesWithFallback(entries);
+                    else PopulateDefaultSurfaces(entries);
 
-            _ = AutoAnalyzeIfNeeded(rooms);
+                    if (kb.Prefabs.Any(p => string.IsNullOrEmpty(p.DisplayName)))
+                        PrefabNamer.NameAll(kb.Prefabs, kb.Catalog);
+                    var built = DungeonBuildKitBuilder.BuildFromModules(kb);
+                    if (built.Count == 0)
+                        built = DungeonBuildKitBuilder.BuildAll(kb, _dats);
+                    var available = kb.Prefabs.Concat(built.SelectMany(k => k.Pieces))
+                        .DistinctBy(p => p.Signature).ToList();
+                    if (available.Count == 0) available = MakeStarterPieces(entries);
+                    return (entries, PortalCompatibilityIndex.Build(kb), built, available);
+                });
+
+                _allRooms = rooms;
+                LoadFavorites();
+                ApplyFavoritesToRooms();
+                if (reload) LoadStarterPresets(rooms);
+                PortalIndex = index;
+                LoadPrefabEntries(pieces, kits);
+                IsLoaded = true;
+                CatalogBuilt?.Invoke(index);
+                if (_allPrefabs.Count == 0)
+                    StatusText = "No pieces found. Check the project DATs and choose Build > Rebuild room catalog.";
+            }
+            catch (Exception ex) {
+                Console.WriteLine($"[RoomPalette] Catalog failed: {ex}");
+                StatusText = "The full catalog could not load. Choose Build > Rebuild room catalog to try again.";
+            }
+            finally {
+                BuildingMessage = "";
+                IsBuildingKnowledgeBase = false;
+            }
         }
 
-        private (List<RoomEntry> Rooms, bool FromKnowledge) LoadRoomCatalog() {
-            var kb = DungeonKnowledgeBuilder.LoadCached();
+        private List<DungeonPrefab> MakeStarterPieces(List<RoomEntry> rooms) {
+            // Before the scan finds donor surfaces, use a verified dungeon stone
+            // for every slot the room needs. Never place an untextured cell.
+            const ushort stone = 0x032A;
+            bool hasStone = _dats.TryGet<Surface>(0x08000000u | stone, out _);
+            var pieces = new List<DungeonPrefab>();
+            foreach (var room in rooms.Where(r => r.PortalCount is >= 1 and <= 4)) {
+                int slots = CountRequiredSurfaceSlots(room);
+                if (slots is <= 0 or > 255) continue;
+                if (room.DefaultSurfaces.Count < slots) {
+                    if (!hasStone) continue;
+                    room.DefaultSurfaces = Enumerable.Repeat(stone, slots).ToList();
+                }
+                var piece = DungeonBuildKitBuilder.TryCreateCellPrefab(new CatalogRoom {
+                    EnvId = room.EnvironmentId, CellStruct = room.CellStructureIndex,
+                    PortalPolyIds = room.PortalPolygonIds, SampleSurfaces = room.DefaultSurfaces
+                }, _dats);
+                if (piece == null || pieces.Count(p => p.KitRole == piece.KitRole) >= 3) continue;
+                pieces.Add(piece);
+                if (pieces.Count >= 12) break;
+            }
+            return pieces;
+        }
+
+        private (List<RoomEntry> Rooms, bool FromKnowledge) LoadRoomCatalog(DungeonKnowledgeBase? kb) {
             if (kb?.Catalog is { Count: > 0 }) {
                 var fromKb = RoomEntriesFromCatalog(kb.Catalog);
                 Console.WriteLine($"[RoomPalette] Loaded {fromKb.Count} rooms from knowledge catalog (skipped Environment scan)");
@@ -311,13 +386,12 @@ namespace WorldBuilder.Editors.Dungeon {
             return result;
         }
 
-        private const int RoomCatalogSidecarVersion = 1;
+        private const int RoomCatalogSidecarVersion = 2;
 
-        private static string RoomCatalogSidecarPath => Path.Combine(
-            System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
-            "ACME WorldBuilder", "dungeon_room_catalog.json");
+        private string RoomCatalogSidecarPath => Path.Combine(
+            DungeonKnowledgeBuilder.CacheDirectory(_dats), "dungeon_room_catalog.json");
 
-        private static bool TryLoadRoomCatalogSidecar(int environmentCount, out List<RoomEntry> rooms) {
+        private bool TryLoadRoomCatalogSidecar(int environmentCount, out List<RoomEntry> rooms) {
             rooms = new List<RoomEntry>();
             try {
                 var path = RoomCatalogSidecarPath;
@@ -326,9 +400,10 @@ namespace WorldBuilder.Editors.Dungeon {
                 var root = doc.RootElement;
                 if (!root.TryGetProperty("version", out var ver) || ver.GetInt32() != RoomCatalogSidecarVersion)
                     return false;
-                if (environmentCount > 0
-                    && root.TryGetProperty("environmentCount", out var envEl)
-                    && envEl.GetInt32() != environmentCount)
+                if (!root.TryGetProperty("sourceStamp", out var stamp)
+                    || stamp.GetString() != DungeonKnowledgeBuilder.SourceStamp(_dats)
+                    || !root.TryGetProperty("environmentCount", out var envEl)
+                    || envEl.GetInt32() != environmentCount)
                     return false;
                 if (!root.TryGetProperty("rooms", out var arr)) return false;
                 foreach (var item in arr.EnumerateArray()) {
@@ -363,13 +438,14 @@ namespace WorldBuilder.Editors.Dungeon {
             return list;
         }
 
-        private static void TrySaveRoomCatalogSidecar(List<RoomEntry> rooms, int environmentCount) {
+        private void TrySaveRoomCatalogSidecar(List<RoomEntry> rooms, int environmentCount) {
             try {
                 var dir = Path.GetDirectoryName(RoomCatalogSidecarPath);
                 if (!string.IsNullOrEmpty(dir))
                     Directory.CreateDirectory(dir);
                 var payload = new Dictionary<string, object?> {
                     ["version"] = RoomCatalogSidecarVersion,
+                    ["sourceStamp"] = DungeonKnowledgeBuilder.SourceStamp(_dats),
                     ["environmentCount"] = environmentCount,
                     ["rooms"] = rooms.Select(r => new Dictionary<string, object?> {
                         ["environmentFileId"] = r.EnvironmentFileId,
@@ -400,62 +476,9 @@ namespace WorldBuilder.Editors.Dungeon {
                 Console.WriteLine($"[RoomPalette] Filled {filled} rooms with fallback surfaces (skipped LandBlockInfo scan)");
         }
 
-        /// <summary>
-        /// If no analysis file exists yet, run room analysis in the background
-        /// so starter presets are available on first launch without manual action.
-        /// </summary>
-        private async Task AutoAnalyzeIfNeeded(List<RoomEntry> rooms) {
-            try {
-                var appDir = Path.Combine(
-                    System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
-                    "ACME WorldBuilder");
-                var analysisPath = Path.Combine(appDir, "dungeon_room_analysis.json");
-                var kbPath = Path.Combine(appDir, "dungeon_knowledge.json");
-
-                // Run room analysis if it hasn't been done yet
-                if (!File.Exists(analysisPath)) {
-                    Console.WriteLine("[RoomPalette] No analysis file found — running auto-analysis...");
-                    await Dispatcher.UIThread.InvokeAsync(() => StatusText = $"{_allRooms.Count} rooms loaded — analyzing...");
-
-                    var report = await Task.Run(() => DungeonRoomAnalyzer.Run(_dats));
-                    DungeonRoomAnalyzer.SaveReport(report, Path.Combine(appDir, "dungeon_room_analysis"));
-
-                    Console.WriteLine($"[RoomPalette] Auto-analysis complete: {report.TotalCellsScanned} cells, {report.UniqueRoomTypes} room types");
-                }
-
-                bool needsKbRebuild = !DungeonKnowledgeBuilder.IsCachedValid();
-                if (needsKbRebuild) {
-                    Console.WriteLine("[RoomPalette] Building knowledge base (expanded prefabs)...");
-                    await Dispatcher.UIThread.InvokeAsync(() => {
-                        IsBuildingKnowledgeBase = true;
-                        BuildingMessage = "Scanning 3400+ dungeons to build piece catalog...\nThis only happens once.";
-                        StatusText = "Building prefab catalog...";
-                    });
-                    await Task.Run(() => DungeonKnowledgeBuilder.Build(_dats));
-                    Console.WriteLine("[RoomPalette] Knowledge base built.");
-
-                    await Dispatcher.UIThread.InvokeAsync(() => {
-                        IsBuildingKnowledgeBase = false;
-                        BuildingMessage = "";
-                        LoadPrefabEntries();
-                    });
-                }
-            }
-            catch (Exception ex) {
-                Console.WriteLine($"[RoomPalette] Auto-analysis failed (non-fatal): {ex}");
-                await Dispatcher.UIThread.InvokeAsync(() => {
-                    IsBuildingKnowledgeBase = false;
-                    BuildingMessage = "";
-                    StatusText = "Piece catalog failed to build. Use Analyze Rooms to try again.";
-                });
-            }
-        }
-
         private void LoadStarterPresets(List<RoomEntry> allRooms) {
             try {
-                var path = Path.Combine(
-                    System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
-                    "ACME WorldBuilder", "dungeon_room_analysis.json");
+                var path = Path.Combine(DungeonKnowledgeBuilder.CacheDirectory(_dats), "dungeon_room_analysis.json");
                 if (!File.Exists(path)) return;
 
                 var json = File.ReadAllText(path);
@@ -503,19 +526,9 @@ namespace WorldBuilder.Editors.Dungeon {
             }
         }
 
-        /// <summary>
-        /// Reload starter presets from dungeon_room_analysis.json (e.g. after Analyze Rooms).
-        /// Call this when the analysis file has been updated.
-        /// </summary>
-        public void ReloadStarterPresets() {
-            if (_allRooms.Count == 0) return;
-            LoadStarterPresets(_allRooms);
-            LoadPrefabEntries();
-        }
-
         public void LoadCatalogRooms() {
             try {
-                var kb = DungeonKnowledgeBuilder.LoadCached();
+                var kb = DungeonKnowledgeBuilder.LoadCached(_dats);
                 if (kb == null || kb.Catalog.Count == 0) return;
 
                 var roomLookup = _allRooms.ToDictionary(r => (r.EnvironmentFileId, r.CellStructureIndex), r => r);
@@ -537,7 +550,7 @@ namespace WorldBuilder.Editors.Dungeon {
         }
 
         private void ApplyCatalogFilter() {
-            var kb = DungeonKnowledgeBuilder.LoadCached();
+            var kb = DungeonKnowledgeBuilder.LoadCached(_dats);
             if (kb == null) return;
 
             var roomLookup = _allRooms.ToDictionary(r => (r.EnvironmentFileId, r.CellStructureIndex), r => r);
@@ -585,7 +598,6 @@ namespace WorldBuilder.Editors.Dungeon {
             if (value) {
                 ShowStarterMode = false; ShowFavoritesMode = false; ShowPrefabsMode = false; ShowFavoritePrefabsMode = false;
                 ApplyPrefabFilter();
-                _ = GeneratePrefabThumbnailsAsync();
             }
         }
 
@@ -614,9 +626,11 @@ namespace WorldBuilder.Editors.Dungeon {
             if (value) {
                 ShowCatalogMode = false; ShowStarterMode = false; ShowFavoritesMode = false; ShowPrefabsMode = false;
             }
+            else if (!ShowStarterMode && !ShowFavoritesMode && !ShowPrefabsMode) {
+                ShowCatalogMode = true;
+            }
             OnPropertyChanged(nameof(ShowPieceSearch));
             ApplyPrefabFilter();
-            if (value) _ = GeneratePrefabThumbnailsAsync();
         }
 
         public bool IsPrefabFavorite(DungeonPrefab prefab) =>
@@ -660,7 +674,7 @@ namespace WorldBuilder.Editors.Dungeon {
 
         /// <summary>Clear all prefab favorites and custom prefabs. Returns the total count removed.</summary>
         public int ClearAllPrefabFavorites() {
-            int count = _favoritePrefabSignatures.Count + _customPrefabs.Count;
+            int count = _favoritePrefabSignatures.Union(_customPrefabs.Select(p => p.Signature)).Count();
             _favoritePrefabSignatures.Clear();
             _customPrefabs.Clear();
             _allPrefabs.RemoveAll(p => p.Signature.StartsWith("custom_"));
@@ -693,61 +707,35 @@ namespace WorldBuilder.Editors.Dungeon {
             ApplyPrefabFilter();
         }
 
-        public void AddCustomPrefab(DungeonPrefab prefab) {
+        public bool AddCustomPrefab(DungeonPrefab prefab) {
             _customPrefabs.Add(prefab);
             _allPrefabs.Add(prefab);
             _favoritePrefabSignatures.Add(prefab.Signature);
-            SaveCustomPrefabs();
-            SavePrefabFavorites();
+            bool saved = SaveCustomPrefabs() && SavePrefabFavorites();
             OnPropertyChanged(nameof(FavoritesButtonText));
             ApplyPrefabFilter();
             _ = GeneratePrefabThumbnailsAsync();
+            return saved;
         }
 
-        public void LoadPrefabEntries() {
-            try {
-                var kb = DungeonKnowledgeBuilder.LoadCached();
-                _allPrefabs = new List<DungeonPrefab>();
-                if (kb?.Prefabs.Count > 0) {
-                    if (kb.Prefabs.Any(p => string.IsNullOrEmpty(p.DisplayName))) {
-                        Console.WriteLine($"[RoomPalette] Naming {kb.Prefabs.Count} prefabs from cached KB...");
-                        PrefabNamer.NameAll(kb.Prefabs, kb.Catalog);
-                    }
-
-                    _allPrefabs.AddRange(kb.Prefabs);
-                }
-
-                LoadCustomPrefabs();
-                foreach (var cp in _customPrefabs) {
-                    if (!_allPrefabs.Any(p => p.Signature == cp.Signature))
-                        _allPrefabs.Add(cp);
-                }
-
-                LoadPrefabFavorites();
-                OnPropertyChanged(nameof(FavoritesButtonText));
-                bool stitched = false;
-                foreach (var custom in _customPrefabs) {
-                    if (CellEditingService.StitchMeetingDoors(custom, _dats))
-                        stitched = true;
-                }
-                if (stitched)
-                    SaveCustomPrefabs();
-                if (kb != null)
-                    InstallBuildKits(kb);
-                ApplyPrefabFilter();
-                Console.WriteLine($"[RoomPalette] Loaded {_allPrefabs.Count} prefab entries ({_customPrefabs.Count} custom, {_favoritePrefabSignatures.Count} favorites, {_kits.Count} kits)");
-                _ = GeneratePrefabThumbnailsAsync();
+        private void LoadPrefabEntries(List<DungeonPrefab> pieces, List<DungeonBuildKit> kits) {
+            _allPrefabs = pieces;
+            LoadCustomPrefabs();
+            foreach (var cp in _customPrefabs) {
+                if (!_allPrefabs.Any(p => p.Signature == cp.Signature))
+                    _allPrefabs.Add(cp);
             }
-            catch (Exception ex) {
-                Console.WriteLine($"[RoomPalette] LoadPrefabEntries: {ex.Message}");
-            }
+            LoadPrefabFavorites();
+            OnPropertyChanged(nameof(FavoritesButtonText));
+            // OnPrefabSelected joins doors against the active DATs on placement.
+            // Opening a catalog must not rewrite a user's saved pieces.
+            InstallBuildKits(kits);
+            ApplyPrefabFilter();
+            Console.WriteLine($"[RoomPalette] Loaded {_allPrefabs.Count} prefab entries ({_customPrefabs.Count} custom, {_favoritePrefabSignatures.Count} favorites, {_kits.Count} kits)");
         }
 
-        private void InstallBuildKits(DungeonKnowledgeBase kb) {
+        private void InstallBuildKits(List<DungeonBuildKit> built) {
             _kits.Clear();
-            var built = DungeonBuildKitBuilder.BuildFromModules(kb);
-            if (built.Count == 0)
-                built = DungeonBuildKitBuilder.BuildAll(kb, _dats);
             if (built.Count > 0) {
                 var best = built[0];
                 _kits["Starter kit"] = best;
@@ -757,14 +745,14 @@ namespace WorldBuilder.Editors.Dungeon {
                 RebuildCatalogCategories();
                 if (CatalogCategory == "Starter kit" || string.IsNullOrEmpty(CatalogCategory) || CatalogCategory == "All")
                     CatalogCategory = best.Style;
-                OnPropertyChanged(nameof(IsStarterKitMode));
-                OnPropertyChanged(nameof(ShowFullKitButton));
                 Console.WriteLine($"[RoomPalette] Default starter kit: {best.Style} ({best.Pieces.Count} rooms)");
             }
             else {
                 RebuildCatalogCategories();
-                Console.WriteLine("[RoomPalette] No connectable kits could be built — falling back to usage heuristic");
             }
+            OnPropertyChanged(nameof(IsStarterKitMode));
+            OnPropertyChanged(nameof(ShowPieceSearch));
+            OnPropertyChanged(nameof(ShowFullKitButton));
         }
 
         private void RebuildCatalogCategories() {
@@ -785,10 +773,9 @@ namespace WorldBuilder.Editors.Dungeon {
             foreach (var name in desired)
                 CatalogCategories.Add(name);
 
-            if (!string.IsNullOrEmpty(selected) && desired.Contains(selected))
-                CatalogCategory = selected;
-            else if (_kits.TryGetValue("Starter kit", out var kit) && desired.Contains(kit.Style))
-                CatalogCategory = kit.Style;
+            CatalogCategory = !string.IsNullOrEmpty(selected) && desired.Contains(selected)
+                ? selected
+                : _kits.TryGetValue("Starter kit", out var kit) ? kit.Style : "Starter kit";
             _suppressPrefabFilter = false;
         }
 
@@ -846,39 +833,40 @@ namespace WorldBuilder.Editors.Dungeon {
             catch { return true; }
         }
 
+        [RelayCommand]
+        private void ResetPieceFilters() {
+            _suppressPrefabFilter = true;
+            ShowFavoritePrefabsMode = false;
+            ShowCatalogMode = true;
+            SearchText = "";
+            ShowCompatibleOnly = false;
+            CatalogCategory = "All pieces";
+            _suppressPrefabFilter = false;
+            ApplyPrefabFilter();
+        }
+
         private void ApplyPrefabFilter() {
             if (_suppressPrefabFilter) return;
-            var query = SearchText?.Trim() ?? "";
+            var query = ShowPieceSearch ? SearchText?.Trim() ?? "" : "";
             var category = CatalogCategory ?? "All pieces";
-            bool isAll = category is "All" or "All pieces";
+            int listCap = ShowFavoritePrefabsMode ? 200 : IsStarterKitMode || category == "Starter kit" ? 12 : 40;
 
-            HashSet<(ushort, ushort)>? compatibleRoomTypes = null;
-            if (_activeOpenPortals.Count > 0 && PortalIndex != null) {
-                compatibleRoomTypes = PortalIndex.GetCompatibleRoomTypesForAny(_activeOpenPortals);
-            }
-
-            IEnumerable<DungeonPrefab> filtered;
+            IEnumerable<DungeonPrefab> filtered = _allPrefabs;
             if (ShowFavoritePrefabsMode) {
-                filtered = _allPrefabs.Where(p => _favoritePrefabSignatures.Contains(p.Signature));
+                filtered = _allPrefabs.Where(p => _favoritePrefabSignatures.Contains(p.Signature))
+                    .OrderByDescending(p => p.Signature.StartsWith("custom_", StringComparison.Ordinal));
             }
             else if (_kits.TryGetValue(category, out var kit)) {
                 filtered = kit.Pieces;
             }
-            else {
-                filtered = _allPrefabs.AsEnumerable();
+            else if (category == "Starter kit") {
+                // Starter kit is a curated view, never a literal prefab category.
+                var small = _allPrefabs.Where(IsStarterKitPiece);
+                if (small.Any())
+                    filtered = small.OrderBy(StarterKitRank).ThenBy(p => p.HasNoRoof).ThenByDescending(p => p.UsageCount);
             }
-
-            if (!isAll && !_kits.ContainsKey(category) && !ShowFavoritePrefabsMode) {
-                filtered = filtered.Where(p => p.Category.Equals(category, StringComparison.OrdinalIgnoreCase));
-            }
-
-            if (category == "Starter kit" && !_kits.ContainsKey(category) && !ShowFavoritePrefabsMode) {
-                filtered = filtered
-                    .Where(IsStarterKitPiece)
-                    .OrderBy(StarterKitRank)
-                    .ThenBy(p => p.HasNoRoof ? 1 : 0)
-                    .ThenByDescending(p => p.UsageCount)
-                    .Take(12);
+            else if (category is not ("All" or "All pieces")) {
+                filtered = filtered.Where(p => string.Equals(p.Category, category, StringComparison.OrdinalIgnoreCase));
             }
 
             if (!string.IsNullOrEmpty(query)) {
@@ -889,45 +877,27 @@ namespace WorldBuilder.Editors.Dungeon {
                     p.Tags.Any(t => t.Contains(query, StringComparison.OrdinalIgnoreCase)));
             }
 
-            var source = filtered.ToList();
             var entries = new List<PrefabListEntry>();
-            int listCap = ShowFavoritePrefabsMode ? 200 : _kits.ContainsKey(category) ? 12 : 40;
-
-            var compatible = new List<DungeonPrefab>();
-            var others = new List<DungeonPrefab>();
             bool haveOpenDoors = _activeOpenPortals.Count > 0 && !ShowFavoritePrefabsMode;
-            bool filterByFit = !ShowFavoritePrefabsMode
-                && (haveOpenDoors || (ShowCompatibleOnly && (compatibleRoomTypes != null || GeometryCache != null)));
-            if (filterByFit) {
-                foreach (var prefab in source) {
-                    if (PrefabWouldPlace(prefab, compatibleRoomTypes)) {
-                        compatible.Add(prefab);
-                        if ((ShowCompatibleOnly || haveOpenDoors) && compatible.Count >= listCap) break;
+            if (haveOpenDoors) {
+                // Prefer known matches, but respect the Fits toggle and Show all
+                // kit rooms. A blank landblock never needs a matching doorway.
+                var compatibleTypes = PortalIndex?.GetCompatibleRoomTypesForAny(_activeOpenPortals);
+                var others = new List<DungeonPrefab>();
+                foreach (var prefab in filtered) {
+                    if (PrefabWouldPlace(prefab, compatibleTypes)) {
+                        entries.Add(BuildPrefabEntry(prefab, isCompatible: true));
+                        if (entries.Count == listCap) break;
                     }
-                    else {
+                    else if (!ShowCompatibleOnly && others.Count < listCap) {
                         others.Add(prefab);
                     }
-                    if (!haveOpenDoors && !ShowCompatibleOnly && compatible.Count >= listCap && others.Count >= listCap)
-                        break;
                 }
-            }
-
-            if (haveOpenDoors && filterByFit) {
-                foreach (var prefab in compatible.Take(listCap))
-                    entries.Add(BuildPrefabEntry(prefab, isCompatible: true));
-            }
-            else if (filterByFit && ShowCompatibleOnly) {
-                foreach (var prefab in compatible.Take(listCap))
-                    entries.Add(BuildPrefabEntry(prefab, isCompatible: true));
-            }
-            else if (filterByFit && compatible.Count > 0) {
-                foreach (var prefab in compatible.Take(listCap))
-                    entries.Add(BuildPrefabEntry(prefab, isCompatible: true));
-                foreach (var prefab in others.Take(listCap))
+                foreach (var prefab in others.Take(listCap - entries.Count))
                     entries.Add(BuildPrefabEntry(prefab, isCompatible: false));
             }
             else {
-                foreach (var prefab in source.Take(listCap))
+                foreach (var prefab in filtered.Take(listCap))
                     entries.Add(BuildPrefabEntry(prefab, isCompatible: false));
             }
 
@@ -939,27 +909,21 @@ namespace WorldBuilder.Editors.Dungeon {
             }
 
             PrefabEntries = new ObservableCollection<PrefabListEntry>(entries);
-
-            if (ShowFavoritePrefabsMode) {
-                StatusText = entries.Count > 0
-                    ? $"{entries.Count} saved piece{(entries.Count == 1 ? "" : "s")}. Click one to place it."
-                    : "No saved pieces yet. Use Build → Favorite individual pieces, or Favorite as whole dungeon.";
+            if (entries.Count == 0) {
+                StatusText = _allPrefabs.Count == 0
+                    ? (IsBuildingKnowledgeBase ? "Loading pieces…" : "No pieces found. Try Build > Rebuild room catalog.")
+                    : !string.IsNullOrEmpty(query) ? "No pieces match your search."
+                    : ShowFavoritePrefabsMode ? "No favorites yet. Save a room selection from the Build menu."
+                    : haveOpenDoors && ShowCompatibleOnly ? "No matching pieces. Choose another doorway or show all pieces."
+                    : "No pieces in this category.";
             }
-            else if (_kits.ContainsKey(category)) {
-                if (_activeOpenPortals.Count == 0 && !ShowCompatibleOnly)
-                    StatusText = "Click a hallway to place the first room";
-                else if (ShowCompatibleOnly)
-                    StatusText = entries.Count > 0
-                        ? "These rooms plugged into that doorway in retail"
-                        : "Nothing in this kit used that doorway — click another glow, or Show all kit rooms";
-                else
-                    StatusText = "Click a doorway so it turns yellow, then hover a room to preview.";
-            }
-            else if (_activeOpenPortals.Count > 0) {
-                StatusText = entries.Count > 0
-                    ? "These pieces used that doorway in retail"
-                    : "Nothing in this list used that doorway. Click another glow.";
-            }
+            else if (ShowFavoritePrefabsMode)
+                StatusText = $"{entries.Count} saved piece{(entries.Count == 1 ? "" : "s")}. Click one to place it.";
+            else if (haveOpenDoors)
+                StatusText = ShowCompatibleOnly ? "Showing pieces that fit the open doorways."
+                    : "Choose a doorway, then hover a piece to preview it.";
+            else
+                StatusText = "Click a piece to place the first room.";
 
             OnPropertyChanged(nameof(ShowFullKitButton));
 
@@ -1563,8 +1527,8 @@ namespace WorldBuilder.Editors.Dungeon {
         }
 
         partial void OnSearchTextChanged(string value) {
-            ApplyFilter();
             if (ShowCatalogMode || ShowPrefabsMode || ShowFavoritePrefabsMode) ApplyPrefabFilter();
+            else ApplyFilter();
         }
         partial void OnMinPortalsChanged(int value) => ApplyFilter();
         partial void OnMaxPortalsChanged(int value) => ApplyFilter();
@@ -1689,7 +1653,7 @@ namespace WorldBuilder.Editors.Dungeon {
             }
         }
 
-        private void SavePrefabFavorites() {
+        private bool SavePrefabFavorites() {
             try {
                 var path = Path.Combine(
                     System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
@@ -1700,9 +1664,11 @@ namespace WorldBuilder.Editors.Dungeon {
                 var json = JsonSerializer.Serialize(_favoritePrefabSignatures.ToList());
                 File.WriteAllText(path, json);
                 Console.WriteLine($"[RoomPalette] Saved {_favoritePrefabSignatures.Count} prefab favorites");
+                return true;
             }
             catch (Exception ex) {
                 Console.WriteLine($"[RoomPalette] SavePrefabFavorites: {ex.Message}");
+                return false;
             }
         }
 
@@ -1726,7 +1692,7 @@ namespace WorldBuilder.Editors.Dungeon {
             }
         }
 
-        private void SaveCustomPrefabs() {
+        private bool SaveCustomPrefabs() {
             try {
                 var path = Path.Combine(
                     System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
@@ -1736,9 +1702,11 @@ namespace WorldBuilder.Editors.Dungeon {
 
                 var options = new JsonSerializerOptions { WriteIndented = true };
                 File.WriteAllText(path, JsonSerializer.Serialize(_customPrefabs, options));
+                return true;
             }
             catch (Exception ex) {
                 Console.WriteLine($"[RoomPalette] SaveCustomPrefabs: {ex.Message}");
+                return false;
             }
         }
 

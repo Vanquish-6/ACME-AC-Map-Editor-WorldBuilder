@@ -42,6 +42,7 @@ namespace WorldBuilder.Editors.Dungeon {
             var usageCount = new Dictionary<(ushort envId, ushort cellStruct), (int count, HashSet<ushort> landblocks)>();
             var portalCountCache = new Dictionary<(ushort envId, ushort cellStruct), int>();
 
+            using var scan = new DungeonCellScan(dats);
             var lbiIds = dats.Dats.GetAllIdsOfType<LandBlockInfo>().ToArray();
             if (lbiIds.Length == 0) {
                 lbiIds = dats.Cell().GetAllIdsOfType<LandBlockInfo>().ToArray();
@@ -53,7 +54,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 for (uint x = 0; x < 256; x++) {
                     for (uint y = 0; y < 256; y++) {
                         var infoId = ((x << 8) | y) << 16 | 0xFFFE;
-                        if (dats.TryGet<LandBlockInfo>(infoId, out var lbi) && lbi.NumCells > 0)
+                        if (scan.TryGet<LandBlockInfo>(infoId, out var lbi) && lbi.NumCells > 0)
                             brute.Add(infoId);
                     }
                 }
@@ -63,14 +64,14 @@ namespace WorldBuilder.Editors.Dungeon {
 
             int totalCells = 0;
             foreach (var lbiId in lbiIds) {
-                if (!dats.TryGet<LandBlockInfo>(lbiId, out var lbi) || lbi.NumCells == 0) continue;
+                if (!scan.TryGet<LandBlockInfo>(lbiId, out var lbi) || lbi.NumCells == 0) continue;
 
                 uint lbId = lbiId >> 16;
                 ushort lbKey = (ushort)(lbId & 0xFFFF);
 
                 for (uint i = 0; i < lbi.NumCells; i++) {
                     uint cellId = (lbId << 16) | (0x0100 + i);
-                    if (!dats.TryGet<EnvCell>(cellId, out var envCell)) continue;
+                    if (!scan.TryGet<EnvCell>(cellId, out var envCell)) continue;
 
                     var key = ((ushort)envCell.EnvironmentId, (ushort)envCell.CellStructure);
                     if (!usageCount.TryGetValue(key, out var entry)) {

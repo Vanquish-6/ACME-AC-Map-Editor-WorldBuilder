@@ -25,14 +25,14 @@ namespace WorldBuilder.Editors.Dungeon {
     /// All dialog construction for the dungeon editor. Returns parsed results so
     /// the ViewModel never builds UI controls directly.
     /// </summary>
-    public class DungeonDialogService {
+    public partial class DungeonDialogService {
 
         public async Task<uint?> ShowNewDungeonDialog() {
             uint? result = null;
             var textBox = new TextBox {
                 Text = "",
                 Width = 300,
-                Watermark = "Landblock hex ID for new dungeon (e.g. FFFF)"
+                Watermark = "Landblock hex ID for new dungeon (e.g. AA01)"
             };
             var errorText = new TextBlock {
                 Text = "",
@@ -69,13 +69,12 @@ namespace WorldBuilder.Editors.Dungeon {
                             new Button {
                                 Content = "Create",
                                 Command = new RelayCommand(() => {
-                                    var parsed = ParseLandblockInput(textBox.Text);
-                                    if (parsed != null) {
-                                        result = parsed;
+                                    if (DungeonBlueprint.TryParseTarget(textBox.Text, out var key)) {
+                                        result = (uint)key << 16;
                                         DialogHost.Close("DungeonDialogHost");
                                     }
                                     else {
-                                        errorText.Text = "Invalid hex ID.";
+                                        errorText.Text = "Choose a landblock from 0001 to FFFE.";
                                         errorText.IsVisible = true;
                                     }
                                 })
@@ -299,9 +298,9 @@ namespace WorldBuilder.Editors.Dungeon {
             DialogHost.Show(panel, "DungeonDialogHost");
         }
 
-        public async System.Threading.Tasks.Task<bool> ShowConfirmDiscard(string title, string message) {
+        public async System.Threading.Tasks.Task<bool> ShowConfirmDiscard(string title, string message, string action = "Discard changes") {
             bool confirmed = false;
-            var discard = new Button { Content = "Discard changes", Padding = new Thickness(12, 6) };
+            var discard = new Button { Content = action, Padding = new Thickness(12, 6) };
             var keep = new Button { Content = "Keep editing", Padding = new Thickness(12, 6), Margin = new Thickness(8, 0, 0, 0) };
             discard.Click += (_, _) => { confirmed = true; DialogHost.Close("DungeonDialogHost"); };
             keep.Click += (_, _) => DialogHost.Close("DungeonDialogHost");
@@ -459,10 +458,7 @@ namespace WorldBuilder.Editors.Dungeon {
 
             // Build thumbnail cache (render once, reuse for both wall/floor grids)
             var thumbCache = new Dictionary<ushort, Avalonia.Media.Imaging.WriteableBitmap?>();
-            if (dats != null) {
-                foreach (var sid in sortedSurfaceIds)
-                    thumbCache[sid] = RenderSurfaceMiniThumb(dats, sid);
-            }
+
 
             // Selecting target: 0 = wall, 1 = floor
             int pickingTarget = 0;
@@ -489,7 +485,8 @@ namespace WorldBuilder.Editors.Dungeon {
             void PopulateSurfaceGrid() {
                 surfaceGrid.Children.Clear();
                 foreach (var sid in sortedSurfaceIds) {
-                    thumbCache.TryGetValue(sid, out var bmp);
+                    if (!thumbCache.TryGetValue(sid, out var bmp) && dats != null)
+                        thumbCache[sid] = bmp = RenderSurfaceMiniThumb(dats, sid);
                     var img = new Avalonia.Controls.Image { Width = 24, Height = 24, Source = bmp };
                     var btn = new Button {
                         Content = img, Padding = new Thickness(1),
@@ -532,8 +529,6 @@ namespace WorldBuilder.Editors.Dungeon {
                 floorBtn.Content = floorContent;
             }
             RefreshPickButtons();
-
-            PopulateSurfaceGrid();
 
             wallInput.TextChanged += (s, e) => {
                 var hex = (wallInput.Text ?? "").Trim().TrimStart('0', 'x', 'X');
@@ -584,9 +579,10 @@ namespace WorldBuilder.Editors.Dungeon {
 
             styleCombo.SelectionChanged += (s, e) => {
                 customPanel.IsVisible = styleCombo.SelectedIndex == customIndex;
+                if (customPanel.IsVisible && surfaceGrid.Children.Count == 0) PopulateSurfaceGrid();
             };
 
-            var seedBox = new TextBox { Text = "0", Width = 100, FontSize = 12, Watermark = "Random" };
+            var seedBox = new TextBox { Text = Random.Shared.Next(1, int.MaxValue).ToString(), Width = 125, FontSize = 12, Watermark = "Random" };
             var randomizeSeedBtn = new Button {
                 Content = "⟳",
                 Padding = new Thickness(6, 2),
@@ -594,7 +590,7 @@ namespace WorldBuilder.Editors.Dungeon {
             };
             Avalonia.Controls.ToolTip.SetTip(randomizeSeedBtn, "Generate a random seed");
             randomizeSeedBtn.Click += (s, e) => {
-                seedBox.Text = new Random().Next(1, 999999).ToString();
+                seedBox.Text = Random.Shared.Next(1, int.MaxValue).ToString();
             };
             var seedRow = new StackPanel {
                 Orientation = Avalonia.Layout.Orientation.Horizontal,
@@ -611,8 +607,7 @@ namespace WorldBuilder.Editors.Dungeon {
 
             void UpdateEstimate() {
                 int target = (int)(roomCount.Value ?? 64);
-                int capEstimate = Math.Max(4, (int)(target * 0.25));
-                estimateLabel.Text = $"~{target} content rooms + ~{capEstimate} cap rooms = ~{target + capEstimate} total cells";
+                estimateLabel.Text = $"Target of {target} rooms. Door caps can add extra rooms.";
             }
             UpdateEstimate();
             roomCount.ValueChanged += (s, e) => UpdateEstimate();
@@ -648,17 +643,9 @@ namespace WorldBuilder.Editors.Dungeon {
                 Margin = new Thickness(0, 0, 0, 4)
             });
             panel.Children.Add(new TextBlock {
-                Text = $"Builds a new dungeon by chaining multi-cell pieces using {kb.TotalEdges:N0} proven connections from {kb.DungeonsScanned:N0} real dungeons. " +
-                       "Each piece is 2-5 cells with correct internal geometry. Connection points use portal transforms from original game data.",
-                FontSize = 11, Foreground = new SolidColorBrush(Color.Parse("#8a7a9e")),
-                TextWrapping = TextWrapping.Wrap, MaxWidth = 350,
-                Margin = new Thickness(0, 0, 0, 4)
-            });
-            panel.Children.Add(new TextBlock {
-                Text = "Tip: Use size presets for quick results, or type any custom target size.",
-                FontSize = 10, Foreground = new SolidColorBrush(Color.Parse("#6a5a7e")),
-                TextWrapping = TextWrapping.Wrap, MaxWidth = 350,
-                Margin = new Thickness(0, -2, 0, 4)
+                Text = $"Preview a new layout before placing it. Automatic uses a matching blueprint when possible. " +
+                       $"New layout combines room pieces using {kb.TotalEdges:N0} known connections.",
+                FontSize = 12, TextWrapping = TextWrapping.Wrap
             });
 
             void AddRow(string label, Control control) {
@@ -671,6 +658,12 @@ namespace WorldBuilder.Editors.Dungeon {
                 row.Children.Add(control);
                 panel.Children.Add(row);
             }
+
+            var layoutCombo = new ComboBox {
+                FontSize = 12, Width = 220,
+                ItemsSource = new[] { "Automatic", "New layout", $"Blueprint only ({kb.Templates.Count})" },
+                SelectedIndex = 0
+            };
 
             var branchingCombo = new ComboBox {
                 FontSize = 12, Width = 150,
@@ -719,6 +712,8 @@ namespace WorldBuilder.Editors.Dungeon {
             useFavoritesCheck.IsCheckedChanged += (s, e) => {
                 bool favOn = useFavoritesCheck.IsChecked == true;
                 styleCombo.IsEnabled = !favOn;
+                layoutCombo.IsEnabled = !favOn;
+                if (favOn) layoutCombo.SelectedIndex = 1;
                 lockStyleCheck.IsEnabled = !favOn;
                 favHint.IsVisible = favOn;
                 if (favOn) {
@@ -727,6 +722,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 }
             };
 
+            AddRow("Layout", layoutCombo);
             AddRow("Dungeon Size:", roomCount);
             panel.Children.Add(estimateLabel);
             AddRow("Size Preset:", sizePresetCombo);
@@ -750,15 +746,40 @@ namespace WorldBuilder.Editors.Dungeon {
             var genBtn = new Button { Content = "Generate", Padding = new Thickness(16, 8), FontSize = 12 };
             var cancelBtn = new Button { Content = "Cancel", Padding = new Thickness(16, 8), FontSize = 12 };
 
+            var validation = BlueprintText("");
+            validation.Foreground = new SolidColorBrush(Color.Parse("#ffaea0"));
+            panel.Children.Add(validation);
+
+            bool ValidSurface(string? input, out ushort id) {
+                var hex = input?.Trim() ?? "";
+                if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) hex = hex[2..];
+                return ushort.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out id)
+                    && id != 0 && (customImportIds.Contains(id) || dats?.ContainsFile(DatArchive.Portal, 0x08000000u | id) == true);
+            }
+
             genBtn.Click += (s, e) => {
-                int.TryParse(seedBox.Text, out var seed);
+                int seed = 0;
+                if (!string.IsNullOrWhiteSpace(seedBox.Text) && !int.TryParse(seedBox.Text, out seed)) {
+                    validation.Text = "Enter a whole number for the seed, or leave it blank.";
+                    return;
+                }
+                if (seed == 0) seed = Random.Shared.Next(1, int.MaxValue);
+                if (roomCount.Value is not decimal count || count < 8 || count > 512 || count != decimal.Truncate(count)) {
+                    validation.Text = "Enter a whole number of rooms between 8 and 512.";
+                    return;
+                }
                 bool useFavs = useFavoritesCheck.IsChecked == true && favCount > 0;
                 int styleIdx = styleCombo.SelectedIndex;
                 bool isCustom = styleIdx == customIndex;
+                if (isCustom && (!ValidSurface(wallInput.Text, out customWall) || !ValidSurface(floorInput.Text, out customFloor))) {
+                    validation.Text = "Choose a wall and floor surface present in these DATs or your imported textures.";
+                    return;
+                }
                 string selectedStyle = isCustom ? "Custom"
                     : (styleIdx >= 0 && styleIdx < styles.Count ? styles[styleIdx] : "All");
                 result = new GeneratorParams {
-                    RoomCount = (int)(roomCount.Value ?? 10),
+                    RoomCount = (int)count,
+                    Layout = (DungeonLayout)layoutCombo.SelectedIndex,
                     Style = useFavs ? "All" : selectedStyle,
                     Seed = seed,
                     AllowVertical = allowVerticalCheck.IsChecked == true,
@@ -780,107 +801,8 @@ namespace WorldBuilder.Editors.Dungeon {
             btnRow.Children.Add(genBtn);
             panel.Children.Add(btnRow);
 
-            await DialogHost.Show(panel, "DungeonDialogHost");
+            await DialogHost.Show(ScrollDialog(panel), "DungeonDialogHost");
             return result;
-        }
-
-        /// <returns>(sourceLb, targetLb) on success, null if cancelled.</returns>
-        public async Task<(ushort sourceLb, ushort targetLb)?> ShowStartFromTemplateDialog(Action<ushort, ushort> copyTemplate) {
-            var dungeons = LocationDatabase.Dungeons
-                .OrderBy(d => d.Name)
-                .Take(200)
-                .ToList();
-
-            if (dungeons.Count == 0) return null;
-
-            var listBox = new ListBox {
-                MaxHeight = 280,
-                Width = 450,
-                FontSize = 12,
-                ItemsSource = dungeons.Select(d => $"{d.Name}  [LB {d.LandblockHex}]").ToList()
-            };
-            var targetTextBox = new TextBox {
-                Text = "",
-                Width = 120,
-                Watermark = "e.g. FFFF"
-            };
-            var errorText = new TextBlock {
-                Text = "",
-                Foreground = Brushes.Red,
-                FontSize = 12,
-                IsVisible = false
-            };
-
-            await DialogHost.Show(new StackPanel {
-                Margin = new Thickness(20),
-                Spacing = 10,
-                Children = {
-                    new TextBlock {
-                        Text = "Start from template",
-                        FontSize = 16,
-                        FontWeight = FontWeight.Bold
-                    },
-                    new TextBlock {
-                        Text = "Pick a dungeon template, then choose the landblock where to create a copy. " +
-                            "The structure (rooms, portals, statics) is copied with new locations; portal connections are preserved.",
-                        TextWrapping = TextWrapping.Wrap,
-                        MaxWidth = 450,
-                        FontSize = 12,
-                        Opacity = 0.8
-                    },
-                    listBox,
-                    new StackPanel {
-                        Orientation = Avalonia.Layout.Orientation.Horizontal,
-                        Spacing = 8,
-                        VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center,
-                        Children = {
-                            new TextBlock { Text = "Target landblock:", VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center },
-                            targetTextBox,
-                            errorText
-                        }
-                    },
-                    new StackPanel {
-                        Orientation = Avalonia.Layout.Orientation.Horizontal,
-                        HorizontalAlignment = Avalonia.Layout.HorizontalAlignment.Right,
-                        Spacing = 10,
-                        Children = {
-                            new Button {
-                                Content = "Cancel",
-                                Command = new RelayCommand(() => DialogHost.Close("DungeonDialogHost"))
-                            },
-                            new Button {
-                                Content = "Create copy",
-                                Command = new RelayCommand(() => {
-                                    var idx = listBox.SelectedIndex;
-                                    if (idx < 0 || idx >= dungeons.Count) {
-                                        errorText.Text = "Select a template.";
-                                        errorText.IsVisible = true;
-                                        return;
-                                    }
-                                    var targetParsed = ParseLandblockInput(targetTextBox.Text);
-                                    if (targetParsed == null) {
-                                        errorText.Text = "Invalid landblock ID.";
-                                        errorText.IsVisible = true;
-                                        return;
-                                    }
-                                    var sourceLb = dungeons[idx].LandblockId;
-                                    var targetLb = (ushort)(targetParsed.Value >> 16);
-                                    if (targetLb == 0) targetLb = (ushort)(targetParsed.Value & 0xFFFF);
-                                    if (sourceLb == targetLb) {
-                                        errorText.Text = "Target must differ from template.";
-                                        errorText.IsVisible = true;
-                                        return;
-                                    }
-                                    copyTemplate(sourceLb, targetLb);
-                                    DialogHost.Close("DungeonDialogHost");
-                                })
-                            }
-                        }
-                    }
-                }
-            }, "DungeonDialogHost");
-
-            return null;
         }
 
         public static uint? ParseLandblockInput(string? input) {

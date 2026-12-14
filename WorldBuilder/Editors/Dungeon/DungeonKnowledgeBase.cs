@@ -6,13 +6,15 @@ namespace WorldBuilder.Editors.Dungeon {
 
     public class DungeonKnowledgeBase {
         /// <summary>Increment when the edge/prefab data format changes to trigger auto-rebuild.</summary>
-        public const int CurrentVersion = 15;
+        public const int CurrentVersion = 16;
         public int Version { get; set; }
+        public string SourceStamp { get; set; } = "";
         public DateTime AnalyzedAt { get; set; }
         public int DungeonsScanned { get; set; }
         public int TotalEdges { get; set; }
         public int TotalPrefabs { get; set; }
         public int TotalCatalogRooms { get; set; }
+        public int TotalTemplates { get; set; }
 
         /// <summary>Horizontal grid step observed in real dungeons (typically 10).</summary>
         public float GridStepH { get; set; } = 10f;

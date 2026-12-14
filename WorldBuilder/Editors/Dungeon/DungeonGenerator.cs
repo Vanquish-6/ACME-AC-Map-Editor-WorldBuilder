@@ -8,7 +8,10 @@ using WorldBuilder.Shared.Lib;
 
 namespace WorldBuilder.Editors.Dungeon {
 
+    public enum DungeonLayout { Automatic, NewLayout, BlueprintOnly }
+
     public record GeneratorParams {
+        public DungeonLayout Layout { get; init; } = DungeonLayout.Automatic;
         /// <summary>Target number of cells (rooms) in the generated dungeon.</summary>
         public int RoomCount { get; init; } = 10;
         public string Style { get; init; } = "All";
@@ -108,12 +111,14 @@ namespace WorldBuilder.Editors.Dungeon {
             ushort landblockKey) {
 
             LastSourceName = "";
-            var kb = DungeonKnowledgeBuilder.LoadCached();
-            if (kb != null && !p.UseFavoritesOnly) {
+            var kb = DungeonKnowledgeBuilder.LoadCached(dats);
+            if (kb != null && !p.UseFavoritesOnly && p.Layout != DungeonLayout.NewLayout) {
                 var stamped = TryGenerateFromBlueprint(p, kb, dats, landblockKey);
                 if (stamped != null)
                     return stamped;
             }
+
+            if (p.Layout == DungeonLayout.BlueprintOnly) return null;
 
             // Auto-retry: if growth stalls badly (< 60% of target), try again with
             // a different seed. This avoids presenting users with stunted dungeons
@@ -126,7 +131,7 @@ namespace WorldBuilder.Editors.Dungeon {
 
             for (int attempt = 0; attempt < MaxRetries; attempt++) {
                 var doc = GenerateOnce(p, availableRooms, dats, landblockKey, attempt);
-                if (doc == null) continue;
+                if (doc == null || doc.Cells.Count < 2 || DungeonBlueprint.ReachableCount(doc) != doc.Cells.Count) continue;
                 int cells = doc.Cells.Count;
                 if (cells > bestCells) {
                     bestDoc = doc;
@@ -182,7 +187,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 _ => 30
             };
 
-            var kb = DungeonKnowledgeBuilder.LoadCached();
+            var kb = DungeonKnowledgeBuilder.LoadCached(dats);
             if (kb == null || kb.Prefabs.Count == 0) {
                 Console.WriteLine("[DungeonGen] No knowledge base — run Analyze Rooms first");
                 return null;
@@ -218,6 +223,7 @@ namespace WorldBuilder.Editors.Dungeon {
             }
 
             bool useFavorites = p.UseFavoritesOnly && p.FavoritePrefabSignatures is { Count: > 0 };
+            if (p.UseFavoritesOnly && !useFavorites) return null;
             var favSigs = p.FavoritePrefabSignatures;
             List<DungeonPrefab>? favPrefabs = null;
             var favoriteRoomTypes = new HashSet<(ushort envId, ushort cs)>();
@@ -229,6 +235,8 @@ namespace WorldBuilder.Editors.Dungeon {
                 if (p.CustomPrefabs is { Count: > 0 })
                     allKnown = allKnown.Concat(p.CustomPrefabs);
                 favPrefabs = allKnown.Where(pf => favSigs!.Contains(pf.Signature)).ToList();
+
+                if (favPrefabs.Count == 0) return null;
 
                 // Decompose favorites into room types — this turns whole-dungeon
                 // favorites into the individual corridor/chamber geometries they contain.
@@ -273,28 +281,11 @@ namespace WorldBuilder.Editors.Dungeon {
             }
 
             var candidates = sourcePool
-                .Where(pf => p.Style == "All" || pf.Style.Equals(p.Style, StringComparison.OrdinalIgnoreCase))
+                .Where(pf => p.Style is "All" or "Custom" || pf.Style.Equals(p.Style, StringComparison.OrdinalIgnoreCase))
                 .Where(PassesFilters)
                 .OrderByDescending(pf => pf.UsageCount)
                 .Take(500)
                 .ToList();
-
-            if (candidates.Count == 0 && useFavorites) {
-                Console.WriteLine($"[DungeonGen] Favorites pool produced 0 candidates after filters, relaxing filters");
-                candidates = sourcePool
-                    .Where(pf => pf.OpenFaces.Count >= 1)
-                    .OrderByDescending(pf => pf.UsageCount)
-                    .Take(500)
-                    .ToList();
-            }
-
-            if (candidates.Count == 0) {
-                candidates = kb.Prefabs
-                    .Where(pf => pf.OpenFaces.Count >= 1)
-                    .OrderByDescending(pf => pf.UsageCount)
-                    .Take(500)
-                    .ToList();
-            }
 
             if (candidates.Count == 0) {
                 Console.WriteLine("[DungeonGen] No suitable prefabs");
@@ -1487,7 +1478,7 @@ namespace WorldBuilder.Editors.Dungeon {
             string? style = p.Style is "All" or "Custom" or "" ? null : p.Style;
             var ranked = new List<(DungeonTemplate template, float score)>();
             foreach (var t in kb.Templates) {
-                if (t.Nodes == null || t.Nodes.Count < 4 || t.Connections == null || t.Connections.Count == 0)
+                if (t.SourceHasBuildings || t.Nodes == null || t.Nodes.Count < 4 || t.Connections == null || t.Connections.Count == 0)
                     continue;
                 if (style != null && !string.IsNullOrEmpty(t.Style) &&
                     !t.Style.Equals(style, StringComparison.OrdinalIgnoreCase))
@@ -1531,10 +1522,12 @@ namespace WorldBuilder.Editors.Dungeon {
                 return null;
             }
 
-            ranked.Sort((a, b) => b.score.CompareTo(a.score));
+            ranked.Sort((a, b) => a.score != b.score ? b.score.CompareTo(a.score)
+                : a.template.SourceLandblock.CompareTo(b.template.SourceLandblock));
             var rng = p.Seed != 0 ? new Random(p.Seed) : new Random();
             int pool = Math.Min(5, ranked.Count);
-            var order = Enumerable.Range(0, pool).OrderBy(_ => rng.Next()).ToList();
+            var order = Enumerable.Range(0, pool).OrderBy(_ => rng.Next())
+                .Concat(Enumerable.Range(pool, Math.Min(15, ranked.Count - pool)));
             foreach (var idx in order) {
                 var template = ranked[idx].template;
                 var doc = InstantiateBlueprint(p, kb, dats, landblockKey, template);
@@ -1577,7 +1570,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 if (num == 0) return null;
                 map[node.Index] = num;
             }
-            if (map.Count < 4) return null;
+            if (map.Count < 4 || map.Count != keep.Count || map.Count != doc.Cells.Count) return null;
 
             int attempted = 0, linked = 0;
             foreach (var conn in template.Connections) {
@@ -1588,7 +1581,8 @@ namespace WorldBuilder.Editors.Dungeon {
                         allowRemap: true, remapMaxCentroidDist: 1.25f))
                     linked++;
             }
-            if (attempted == 0 || linked < attempted * 0.8f) return null;
+            if (attempted == 0 || linked != attempted || DungeonBlueprint.ReachableCount(doc) != doc.Cells.Count)
+                return null;
 
             var geoCache = new PortalGeometryCache(dats);
             doc.RecomputePortalFlags(dats);
@@ -1612,55 +1606,43 @@ namespace WorldBuilder.Editors.Dungeon {
         /// Drop far dead-ends until the blueprint is near the requested room count.
         /// The entrance and any room that would split the dungeon stay put.
         /// </summary>
-        private static HashSet<int> TrimBlueprint(DungeonTemplate template, int target) {
+        public static HashSet<int> TrimBlueprint(DungeonTemplate template, int target) {
             var keep = new HashSet<int>(template.Nodes.Select(n => n.Index));
+            if (keep.Count == 0 || keep.Count != template.Nodes.Count) return new();
             int entry = keep.Contains(template.EntryIndex) ? template.EntryIndex : template.Nodes[0].Index;
-            var adj = new Dictionary<int, List<int>>();
-            foreach (var n in keep) adj[n] = new List<int>();
-            foreach (var conn in template.Connections) {
-                if (!adj.ContainsKey(conn.NodeA) || !adj.ContainsKey(conn.NodeB) || conn.NodeA == conn.NodeB)
-                    continue;
-                adj[conn.NodeA].Add(conn.NodeB);
-                adj[conn.NodeB].Add(conn.NodeA);
+            // A pair of rooms may share several doors. Count neighbors, not doorways.
+            var neighbors = keep.ToDictionary(n => n, _ => new HashSet<int>());
+            foreach (var c in template.Connections) {
+                if (c.NodeA == c.NodeB || !keep.Contains(c.NodeA) || !keep.Contains(c.NodeB)) return new();
+                neighbors[c.NodeA].Add(c.NodeB);
+                neighbors[c.NodeB].Add(c.NodeA);
             }
 
-            while (keep.Count > target) {
-                int leaf = -1;
-                int bestDepth = -1;
-                foreach (var n in keep) {
-                    if (n == entry) continue;
-                    int degree = 0;
-                    if (adj.TryGetValue(n, out var nbrs)) {
-                        foreach (var other in nbrs)
-                            if (keep.Contains(other)) degree++;
-                    }
-                    if (degree != 1) continue;
-                    int depth = BlueprintDepth(entry, n, keep, adj);
-                    if (depth > bestDepth) {
-                        bestDepth = depth;
-                        leaf = n;
-                    }
+            // Pruning a leaf cannot affect any other room's distance from the entrance.
+            // One breadth-first pass is enough, even on a large branching blueprint.
+            var depth = new Dictionary<int, int> { [entry] = 0 };
+            var queue = new Queue<int>();
+            queue.Enqueue(entry);
+            while (queue.TryDequeue(out var current)) {
+                foreach (var next in neighbors[current]) {
+                    if (depth.TryAdd(next, depth[current] + 1)) queue.Enqueue(next);
                 }
-                if (leaf < 0) break;
-                keep.Remove(leaf);
+            }
+            if (depth.Count != keep.Count) return new();
+            var leaves = new SortedSet<(int negativeDepth, int id)>();
+            void OfferLeaf(int n) {
+                if (n != entry && neighbors[n].Count == 1) leaves.Add((-depth[n], n));
+            }
+            foreach (var n in keep) OfferLeaf(n);
+            while (keep.Count > target && leaves.Count > 0) {
+                var leaf = leaves.Min;
+                leaves.Remove(leaf);
+                keep.Remove(leaf.id);
+                var parent = neighbors[leaf.id].Single();
+                neighbors[parent].Remove(leaf.id);
+                OfferLeaf(parent);
             }
             return keep;
-        }
-
-        private static int BlueprintDepth(int entry, int target, HashSet<int> keep, Dictionary<int, List<int>> adj) {
-            var seen = new HashSet<int> { entry };
-            var q = new Queue<(int node, int depth)>();
-            q.Enqueue((entry, 0));
-            while (q.Count > 0) {
-                var (node, depth) = q.Dequeue();
-                if (node == target) return depth;
-                if (!adj.TryGetValue(node, out var nbrs)) continue;
-                foreach (var n in nbrs) {
-                    if (!keep.Contains(n) || !seen.Add(n)) continue;
-                    q.Enqueue((n, depth + 1));
-                }
-            }
-            return 0;
         }
 
         private static List<ushort> PlacePrefabAtOrigin(DungeonDocument doc, IDatReaderWriter dats, DungeonPrefab prefab) {

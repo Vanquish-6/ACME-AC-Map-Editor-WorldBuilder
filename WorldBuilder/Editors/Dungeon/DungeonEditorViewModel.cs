@@ -113,7 +113,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 if (!HasDungeon)
                     return "Open a dungeon, start empty, or generate one. New empty opens starter rooms you can click to place.";
                 if (NeedsFirstRoom)
-                    return "Click a hallway on the left. It appears here immediately.";
+                    return "Pick a piece on the left, start from a blueprint, or generate a layout.";
                 if (SelectedTool is RoomPlacementTool roomTool)
                     return roomTool.FitHint;
                 if (SelectedTool == null)
@@ -518,25 +518,11 @@ namespace WorldBuilder.Editors.Dungeon {
                 EditingContext.GeometryCache ??= new PortalGeometryCache(_dats);
                 RoomPalette.GeometryCache = EditingContext.GeometryCache;
             }
+            RoomPalette.CatalogBuilt += OnCatalogBuilt;
             RoomPalette.RoomSelected += OnRoomSelected;
             RoomPalette.PrefabSelected += OnPrefabSelected;
             RoomPalette.PrefabHoverChanged += OnPrefabHoverChanged;
             OnPropertyChanged(nameof(RoomPalette));
-
-            _ = Task.Run(() => {
-                var kb = DungeonKnowledgeBuilder.LoadCached();
-                if (kb == null) return;
-                var idx = PortalCompatibilityIndex.Build(kb);
-                Dispatcher.UIThread.Post(() => {
-                    EditingContext.PortalIndex = idx;
-                    EditingContext.GeometryCache ??= new PortalGeometryCache(_dats);
-                    if (RoomPalette != null) {
-                        RoomPalette.PortalIndex = idx;
-                        RoomPalette.GeometryCache = EditingContext.GeometryCache;
-                    }
-                    UpdatePaletteCompatibility();
-                });
-            });
 
             ObjectBrowser = new DungeonObjectBrowserViewModel(_dats,
                 () => _scene?.ThumbnailService, settings: Settings);
@@ -1436,7 +1422,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 return;
             }
 
-            var kb = DungeonKnowledgeBuilder.LoadCached();
+            var kb = DungeonKnowledgeBuilder.LoadCached(_dats);
             if (kb == null) {
                 StatusText = "Knowledge base not loaded — run Analyze Rooms first";
                 return;
@@ -1557,7 +1543,7 @@ namespace WorldBuilder.Editors.Dungeon {
 
         private DungeonCappingService? CreateCappingService() {
             if (_document == null || _dats == null) return null;
-            var kb = DungeonKnowledgeBuilder.LoadCached();
+            var kb = DungeonKnowledgeBuilder.LoadCached(_dats);
             if (kb == null || kb.DeadEndIndex.Count == 0) return null;
 
             var portalIndex = EditingContext.PortalIndex;
@@ -1782,6 +1768,7 @@ namespace WorldBuilder.Editors.Dungeon {
 
         private void OnRoomSelected(object? sender, RoomEntry room) {
             if (_document == null) EnsureDocument();
+            if (_document == null) return;
             HasDungeon = true;
             EditingContext.Document = _document;
 
@@ -1813,6 +1800,7 @@ namespace WorldBuilder.Editors.Dungeon {
 
         private void OnPrefabSelected(object? sender, DungeonPrefab prefab) {
             if (_document == null) EnsureDocument();
+            if (_document == null) return;
             HasDungeon = true;
             EditingContext.Document = _document;
 
@@ -1881,7 +1869,7 @@ namespace WorldBuilder.Editors.Dungeon {
         }
 
         [RelayCommand]
-        private void SaveSelectionAsPrefab() {
+        private async Task SaveSelectionAsPrefab() {
             if (Selection.SelectedCells.Count == 0 || _document == null || RoomPalette == null) {
                 StatusText = "Select one or more rooms first, then save as favorite piece";
                 return;
@@ -1893,7 +1881,19 @@ namespace WorldBuilder.Editors.Dungeon {
                 return;
             }
 
-            RoomPalette.AddCustomPrefab(prefab);
+            await SaveNamedPiece(prefab);
+        }
+
+        private async Task SaveNamedPiece(DungeonPrefab prefab) {
+            var name = await Dialogs.NamePiece(prefab);
+            if (name == null || RoomPalette == null) return;
+            prefab.DisplayName = name;
+            if (!RoomPalette.AddCustomPrefab(prefab)) {
+                StatusText = "This piece is available in this session, but its favorites file could not be saved.";
+                return;
+            }
+            RoomPalette.SearchText = "";
+            RoomPalette.ShowFavoritePrefabsMode = true;
             StatusText = $"Saved \"{prefab.DisplayName}\" to favorites ({prefab.Cells.Count} cell{(prefab.Cells.Count != 1 ? "s" : "")}, {prefab.OpenFaces.Count} open door{(prefab.OpenFaces.Count != 1 ? "s" : "")})";
         }
 
@@ -1930,7 +1930,7 @@ namespace WorldBuilder.Editors.Dungeon {
             foreach (var cell in _document.Cells)
                 roomTypes.Add((cell.EnvironmentId, cell.CellStructure));
 
-            var kb = DungeonKnowledgeBuilder.LoadCached();
+            var kb = DungeonKnowledgeBuilder.LoadCached(_dats);
             if (kb == null || kb.Prefabs.Count == 0) {
                 StatusText = "Knowledge base not ready — try again after it finishes building";
                 return;
@@ -1950,8 +1950,11 @@ namespace WorldBuilder.Editors.Dungeon {
         }
 
         [RelayCommand]
-        private void ClearAllFavorites() {
+        private async Task ClearAllFavorites() {
             if (RoomPalette == null) return;
+            if (!await Dialogs.ShowConfirmDiscard("Clear all favorites?",
+                "This removes every favorite, including your saved custom rooms and whole-dungeon pieces. This cannot be undone.",
+                "Clear favorites")) return;
             int cleared = RoomPalette.ClearAllPrefabFavorites();
             StatusText = cleared > 0
                 ? $"Cleared {cleared} favorites and custom prefabs"
@@ -1960,7 +1963,7 @@ namespace WorldBuilder.Editors.Dungeon {
 
         /// <summary>Save the entire current dungeon as a single custom prefab and favorite it.</summary>
         [RelayCommand]
-        private void FavoriteDungeonWhole() {
+        private async Task FavoriteDungeonWhole() {
             if (_document == null || _document.Cells.Count == 0 || RoomPalette == null) {
                 StatusText = "Open a dungeon first, then favorite it";
                 return;
@@ -1972,9 +1975,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 return;
             }
 
-            RoomPalette.AddCustomPrefab(prefab);
-            StatusText = $"Saved whole dungeon as \"{prefab.DisplayName}\" ({prefab.Cells.Count} cells) — added to favorites";
-            Console.WriteLine($"[Dungeon] FavoriteDungeonWhole: LB {_loadedLandblockKey:X4}, {prefab.Cells.Count} cells, sig={prefab.Signature[..Math.Min(30, prefab.Signature.Length)]}...");
+            await SaveNamedPiece(prefab);
         }
 
         [RelayCommand]
@@ -2047,32 +2048,41 @@ namespace WorldBuilder.Editors.Dungeon {
                 : null);
         }
 
+        private void OnCatalogBuilt(PortalCompatibilityIndex index) {
+            EditingContext.PortalIndex = index;
+            if (RoomPalette != null) RoomPalette.PortalIndex = index;
+            UpdatePaletteCompatibility();
+        }
+
         [RelayCommand]
         private async Task AnalyzeRooms() {
             if (_dats == null) {
                 StatusText = "No DAT loaded";
                 return;
             }
-            StatusText = "Analyzing dungeon rooms + building knowledge base...";
-            Console.WriteLine("[Dungeon] AnalyzeRooms: starting...");
+            if (RoomPalette is not { } palette) return;
+            var loading = palette.LoadRoomsAsync();
+            if (!loading.IsCompleted) {
+                StatusText = "The room catalog is already loading. You can place pieces while it finishes.";
+                return;
+            }
+            StatusText = "Rebuilding the room catalog from the current DAT files...";
             try {
-                var report = await Task.Run(() => DungeonRoomAnalyzer.Run(_dats));
-                Console.WriteLine($"[Dungeon] AnalyzeRooms: done - {report.TotalLandblocksScanned} landblocks, {report.TotalCellsScanned} cells, {report.UniqueRoomTypes} room types");
-                var outDir = Path.Combine(
-                    System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
-                    "ACME WorldBuilder");
-                var outPath = Path.Combine(outDir, "dungeon_room_analysis");
-                DungeonRoomAnalyzer.SaveReport(report, outPath);
-
-                StatusText = "Building dungeon knowledge base (adjacency + prefabs)...";
-                var kb = DungeonKnowledgeBuilder.LoadCached();
-                if (kb == null || kb.Edges.Count == 0) {
-                    kb = await Task.Run(() => DungeonKnowledgeBuilder.Build(_dats));
-                }
-                Console.WriteLine($"[Dungeon] Knowledge base: {kb.TotalEdges} edges, {kb.TotalPrefabs} prefabs");
-
-                StatusText = $"Analysis complete: {report.UniqueRoomTypes} room types, {kb.TotalEdges} adjacency edges, {kb.TotalPrefabs} prefabs";
-                RoomPalette?.ReloadStarterPresets();
+                var dats = _dats;
+                var kb = await Task.Run(() => DungeonKnowledgeBuilder.Build(dats));
+                if (_scene == null || RoomPalette != palette) return;
+                await palette.ReloadCatalogAsync();
+                StatusText = $"Catalog ready with {kb.TotalPrefabs:N0} pieces and {kb.Templates.Count:N0} layouts. Preparing the room report...";
+                // The optional usage report must never prevent a rebuilt palette from appearing.
+                var outPath = Path.Combine(DungeonKnowledgeBuilder.CacheDirectory(dats), "dungeon_room_analysis");
+                var report = await Task.Run(() => {
+                    var analysis = DungeonRoomAnalyzer.Run(dats);
+                    Directory.CreateDirectory(DungeonKnowledgeBuilder.CacheDirectory(dats));
+                    DungeonRoomAnalyzer.SaveReport(analysis, outPath);
+                    return analysis;
+                });
+                if (_scene == null || RoomPalette != palette) return;
+                StatusText = $"Catalog ready with {report.UniqueRoomTypes:N0} room types and {kb.TotalPrefabs:N0} pieces.";
                 ShowAnalysisResultDialog(report, outPath);
             }
             catch (Exception ex) {
@@ -2088,74 +2098,59 @@ namespace WorldBuilder.Editors.Dungeon {
                 StatusText = "No DAT loaded";
                 return;
             }
-            if (!await ConfirmDiscardIfDirty("generate a new dungeon")) return;
-
-            var kb = DungeonKnowledgeBuilder.LoadCached();
+            if (RoomPalette is not { } palette) return;
+            var loading = palette.LoadRoomsAsync();
+            if (!loading.IsCompleted)
+                StatusText = "Preparing the room catalog for generation. Blueprints and individual pieces are available now.";
+            await loading;
+            if (_scene == null || RoomPalette != palette) return;
+            var kb = DungeonKnowledgeBuilder.LoadCached(_dats);
             if (kb == null || kb.Edges.Count == 0) {
-                if (RoomPalette?.IsBuildingKnowledgeBase == true) {
-                    StatusText = "Knowledge base is rebuilding — please wait for it to finish, then try again";
-                }
-                else {
-                    StatusText = "Knowledge base needs rebuilding — restarting the editor will trigger an automatic rebuild";
-                }
+                StatusText = "No room connections available. Use Build > Rebuild room catalog, or choose Blueprints.";
                 return;
             }
+            if (!await ConfirmDiscardIfDirty("generate a new dungeon")) return;
 
             var result = await ShowGenerateDialog(kb);
             if (result == null) return;
 
-            var modeLabel = result.UseFavoritesOnly ? "favorites-only" : result.Style;
-            StatusText = $"Generating {result.RoomCount}-size {modeLabel} dungeon...";
             try {
-                ushort lbKey = _loadedLandblockKey;
-                if (lbKey == 0 || lbKey == 0xFFFF)
-                    lbKey = FindEmptyCustomLandblock();
-                if (_document == null) {
-                    _loadedLandblockKey = lbKey;
-                    _document = GetOrCreateDungeonDoc(lbKey);
-                    HasDungeon = true;
-                }
-
-                var allRooms = RoomPalette?.GetAllRooms() ?? new List<RoomEntry>();
-                var generated = await Task.Run(() => DungeonGenerator.Generate(result, allRooms, _dats, lbKey));
-
-                if (generated == null || generated.Cells.Count == 0) {
-                    StatusText = "Generation failed — not enough adjacency data for this style";
+                var target = SuggestedDestination();
+                if (target == null) {
+                    StatusText = "No free AA00-AAFF landblock. Use Build > New at landblock to pick an empty one.";
                     return;
                 }
-
-                CommandHistory.Clear();
-                if (_document != null) {
-                    _document.CopyFrom(generated);
+                var allRooms = RoomPalette?.GetAllRooms() ?? new List<RoomEntry>();
+                while (true) {
+                    StatusText = $"Generating {result.RoomCount} rooms with seed {result.Seed}…";
+                    var generated = await Task.Run(() => DungeonGenerator.Generate(result, allRooms, _dats, target.Value));
+                    if (generated == null || generated.Cells.Count == 0) {
+                        StatusText = result.Layout == DungeonLayout.BlueprintOnly
+                            ? "No connected blueprint matched. Try another size or style, allow stairs, or choose Automatic."
+                            : "No connected layout matched. Try another style or seed, or allow stairs.";
+                        return;
+                    }
+                    var source = DungeonGenerator.LastSourceName;
+                    var issue = generated.ValidateComprehensive().FirstOrDefault(r => r.Severity == DungeonDocument.ValidationSeverity.Error);
+                    if (issue != null) {
+                        StatusText = $"Generation stopped. {issue.Message}";
+                        return;
+                    }
+                    int open = new DungeonOpenPortalCache().Count(generated, _dats, target.Value);
+                    var choice = await Dialogs.ReviewGenerated(generated, result.Seed, source, open);
+                    if (choice == DungeonDialogService.ReviewChoice.Cancel) {
+                        StatusText = "Generation cancelled. No project changes.";
+                        return;
+                    }
+                    if (choice == DungeonDialogService.ReviewChoice.Reroll) {
+                        result = result with { Seed = Random.Shared.Next(1, int.MaxValue) };
+                        continue;
+                    }
+                    if (!InstallLayout(generated, target.Value)) return;
+                    var origin = string.IsNullOrEmpty(source) ? "New layout" : source;
+                    StatusText = $"{origin} · {target.Value:X4} · {CellCount} rooms · {open} open doors · Seed {result.Seed}";
+                    return;
                 }
-
-                RefreshRendering();
-                _needsCameraFocus = true;
-                CellCount = _document?.Cells.Count ?? 0;
-                int openPortals = CountOpenPortals();
-
-                // Validate the generated dungeon and show a summary
-                var validationResults = _document?.ValidateComprehensive();
-                int valErrors = validationResults?.Count(r => r.Severity == DungeonDocument.ValidationSeverity.Error) ?? 0;
-                int valWarnings = validationResults?.Count(r => r.Severity == DungeonDocument.ValidationSeverity.Warning) ?? 0;
-
-                var branchLabels = new[] { "linear", "moderate", "heavy" };
-                var sizeLabels = new[] { "small rooms", "mixed", "large rooms" };
-                var opts = new List<string>();
-                if (result.UseFavoritesOnly) opts.Add("favorites");
-                if (!result.AllowVertical) opts.Add("no vertical");
-                if (result.LockStyle) opts.Add("style-locked");
-                opts.Add(branchLabels[Math.Clamp(result.Branching, 0, 2)]);
-                opts.Add(sizeLabels[Math.Clamp(result.RoomSize, 0, 2)]);
-                var optsStr = opts.Count > 0 ? $" [{string.Join(", ", opts)}]" : "";
-                var valStr = valErrors > 0 ? $"  ({valErrors} errors, {valWarnings} warnings — run Validate)"
-                           : valWarnings > 0 ? $"  ({valWarnings} warnings)"
-                           : "";
-                var source = string.IsNullOrEmpty(DungeonGenerator.LastSourceName)
-                    ? ""
-                    : $" from {DungeonGenerator.LastSourceName}";
-                StatusText = $"Generated size {CellCount}{source} ({openPortals} open doorways){optsStr}.{valStr}";
-                Console.WriteLine($"[Dungeon] Generated: {CellCount} cells, {result.RoomCount} target, {openPortals} open portals, style={result.Style}, favorites={result.UseFavoritesOnly}, seed={result.Seed}");
             }
             catch (Exception ex) {
                 StatusText = $"Generation failed: {ex.Message}";
@@ -2212,7 +2207,8 @@ namespace WorldBuilder.Editors.Dungeon {
         [RelayCommand]
         private async Task NewDungeon() {
             if (!await ConfirmDiscardIfDirty("start a new dungeon")) return;
-            BeginFromScratch(FindEmptyCustomLandblock());
+            if (FindEmptyCustomLandblock() is ushort key) BeginFromScratch(key);
+            else StatusText = "No free AA00-AAFF landblock. Use Build > New at landblock to choose another.";
         }
 
         [RelayCommand]
@@ -2228,18 +2224,32 @@ namespace WorldBuilder.Editors.Dungeon {
             BeginFromScratch(lbKey);
         }
 
-        private ushort FindEmptyCustomLandblock() {
-            for (int i = 0; i <= 0xFF; i++) {
-                var key = (ushort)(0xAA00 + i);
-                var doc = GetOrCreateDungeonDoc(key);
-                if (doc != null && doc.Cells.Count == 0)
-                    return key;
-            }
-            return 0xAAAA;
+        private bool IsFreeDestination(ushort key) {
+            if (_dats == null || _project == null) return false;
+            var manager = _project.DocumentManager;
+            return DungeonBlueprint.IsVacant(_dats, key, candidate => {
+                var id = $"dungeon_{candidate:X4}";
+                if (manager.ActiveDocs.TryGetValue(id, out var active))
+                    return active is DungeonDocument { Cells.Count: 0, InstancePlacements.Count: 0 };
+                // Storage can await a database lock. Do not capture the UI context on the storage path.
+                var saved = Task.Run(() => manager.DocumentStorageService.GetDocumentAsync(id)).GetAwaiter().GetResult();
+                if (saved == null) return true;
+                using var doc = new DungeonDocument(Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance) { Id = id };
+                return doc.LoadFromProjection(saved.Data) && doc.Cells.Count == 0 && doc.InstancePlacements.Count == 0;
+            });
         }
 
+        private ushort? FindEmptyCustomLandblock() => DungeonBlueprint.SuggestTarget(IsFreeDestination);
+
+        private ushort? SuggestedDestination() =>
+            _document != null && IsFreeDestination(_loadedLandblockKey) ? _loadedLandblockKey : FindEmptyCustomLandblock();
+
         private void BeginFromScratch(ushort lbKey) {
-            CommandHistory.Clear();
+            if (!IsFreeDestination(lbKey)) {
+                StatusText = $"Landblock {lbKey:X4} is occupied or unreadable. Use Open to edit an existing dungeon.";
+                return;
+            }
+            ResetEditingState();
             _loadedLandblockKey = lbKey;
             _document = GetOrCreateDungeonDoc(lbKey);
             if (_document == null) {
@@ -2258,9 +2268,7 @@ namespace WorldBuilder.Editors.Dungeon {
             RefreshInstancePlacementList();
             HasDungeon = true;
             CellCount = 0;
-            RoomPalette?.PrepareFromScratch();
-            var roomTool = Tools.OfType<RoomPlacementTool>().FirstOrDefault();
-            if (roomTool != null) SelectTool(roomTool);
+            ShowStarterPieces();
 
             if (_scene != null) {
                 _scene.RefreshFromDocument(_document);
@@ -2271,13 +2279,29 @@ namespace WorldBuilder.Editors.Dungeon {
                 _scene.Camera.LookAt(lbCenter);
             }
 
-            StatusText = $"Empty dungeon 0x{lbKey:X4} — click a hallway on the left";
             HasUnsavedChanges = false;
+        }
+
+        [RelayCommand]
+        private void ShowStarterPieces() {
+            if (!NeedsFirstRoom || RoomPalette == null) return;
+            RoomPalette.PrepareFromScratch();
+            if (Tools.OfType<RoomPlacementTool>().FirstOrDefault() is { } roomTool)
+                SelectTool(roomTool);
+            if (DockingManager.AllPanels.FirstOrDefault(p => p.Id == "RoomPalette") is { } panel) {
+                panel.Location = Lib.Docking.DockLocation.Left;
+                panel.IsVisible = true;
+            }
+            StatusText = $"Empty dungeon {_loadedLandblockKey:X4}. Choose a piece on the left or browse blueprints.";
         }
 
         private void EnsureDocument() {
             if (_document != null) return;
-            _loadedLandblockKey = 0xAAAA;
+            if (FindEmptyCustomLandblock() is not ushort key) {
+                StatusText = "No free AA00-AAFF landblock. Use Build > New at landblock to pick one.";
+                return;
+            }
+            _loadedLandblockKey = key;
             _document = GetOrCreateDungeonDoc(_loadedLandblockKey);
             RefreshInstancePlacementList();
             HasDungeon = true;
@@ -2626,12 +2650,14 @@ namespace WorldBuilder.Editors.Dungeon {
             if (_dats == null || _project == null) return;
             if (!await ConfirmDiscardIfDirty("copy a template dungeon")) return;
 
-            if (!WorldBuilder.Lib.LocationDatabase.Dungeons.Any()) {
-                StatusText = "No dungeon templates found";
-                return;
+            try {
+                var result = await Dialogs.ShowStartFromTemplateDialog(_dats, SuggestedDestination(), IsFreeDestination);
+                if (result.HasValue) InstallLayout(result.Value.source, result.Value.target);
             }
-
-            await Dialogs.ShowStartFromTemplateDialog(CopyTemplateToLandblock);
+            catch (Exception ex) {
+                StatusText = $"Could not open the dungeon blueprint. {ex.Message}";
+                Console.WriteLine($"[Dungeon] Blueprint error: {ex}");
+            }
         }
 
         /// <summary>
@@ -2639,7 +2665,8 @@ namespace WorldBuilder.Editors.Dungeon {
         /// Creates a new document at target with same structure, positions, and portal connectivity.
         /// </summary>
         public void CopyDungeonTemplate(ushort sourceLb, ushort targetLb) {
-            CopyTemplateToLandblock(sourceLb, targetLb);
+            if (_dats == null || sourceLb == targetLb) return;
+            InstallLayout(DungeonBlueprint.Read(_dats, sourceLb), targetLb);
         }
 
         /// <summary>
@@ -2660,55 +2687,44 @@ namespace WorldBuilder.Editors.Dungeon {
             StatusText = $"Applied textures to {updated} room(s)";
         }
 
-        /// <summary>
-        /// Copy a dungeon from source landblock to target landblock.
-        /// Creates a new document at target with same structure, positions, and portal connectivity.
-        /// </summary>
-        private void CopyTemplateToLandblock(ushort sourceLb, ushort targetLb) {
-            if (_scene == null || _project == null || _dats == null) return;
-
-            CommandHistory.Clear();
-            var sourceDoc = GetOrCreateDungeonDoc(sourceLb);
-            if (sourceDoc == null) {
-                StatusText = $"LB {sourceLb:X4}: No dungeon cells to copy";
-                return;
-            }
-            // Force fresh load from DAT to ensure we have raw DAT Z values,
-            // not stale world-Z from an old project save.
-            sourceDoc.ReloadFromDat(_dats);
-            if (sourceDoc.Cells.Count == 0) {
-                StatusText = $"LB {sourceLb:X4}: No dungeon cells to copy";
-                return;
-            }
-
-            var targetDoc = GetOrCreateDungeonDoc(targetLb);
-            if (targetDoc == null) {
-                StatusText = $"LB {targetLb:X4}: Failed to create document";
-                return;
-            }
-
-            // Check if the target landblock already has cells (building interiors, etc.)
-            // Start dungeon cells after any existing ones to avoid overwriting them.
-            ushort startCell = 0x0100;
-            uint targetLbiId = ((uint)targetLb << 16) | 0xFFFE;
-            if (_dats.TryGet<LandBlockInfo>(targetLbiId, out var targetLbi) && targetLbi.NumCells > 0) {
-                startCell = (ushort)(0x0100 + targetLbi.NumCells);
-                Console.WriteLine($"[Dungeon] Target LB {targetLb:X4} has {targetLbi.NumCells} existing cells " +
-                    $"({targetLbi.Buildings?.Count ?? 0} buildings, {targetLbi.Objects?.Count ?? 0} objects). " +
-                    $"Dungeon cells will start at 0x{startCell:X4}.");
-            }
-
-            targetDoc.CopyFrom(sourceDoc, startCell);
-            _document = targetDoc;
-            RefreshInstancePlacementList();
-            _loadedLandblockKey = targetLb;
+        private void ResetEditingState() {
+            CancelPlacement();
+            if (IsObjectPlacementMode) CancelObjectPlacement();
+            if (Tools.OfType<SelectTool>().FirstOrDefault() is { } tool) SelectTool(tool);
+            Selection.DeselectCell();
+            Selection.DeselectObject();
+            Selection.DeselectInstancePlacement();
+            EditingContext.HiddenCells.Clear();
+            EditingContext.LockedCells.Clear();
+            EditingContext.CellGroups.Clear();
             _targetCellId = 0;
+            CommandHistory.Clear();
+            _openPortalCache.Invalidate();
+        }
 
-            _scene.RefreshFromDocument(_document);
+        private bool InstallLayout(DungeonDocument source, ushort target) {
+            if (_scene == null || _project == null || _dats == null) return false;
+            if (source.Cells.Count == 0 || !IsFreeDestination(target)) {
+                StatusText = $"Cannot copy an empty dungeon or write to occupied landblock {target:X4}.";
+                return false;
+            }
+            var destination = GetOrCreateDungeonDoc(target);
+            if (destination == null || !destination.CopyFrom(source)) {
+                StatusText = $"Could not create a dungeon at {target:X4}.";
+                return false;
+            }
+            ResetEditingState();
+            _loadedLandblockKey = target;
+            _document = destination;
+            EditingContext.Document = _document;
             CellCount = _document.Cells.Count;
-            StatusText = $"LB {targetLb:X4}: {CellCount} cells (copied from {sourceLb:X4})";
             HasDungeon = true;
+            HasUnsavedChanges = true;
             _needsCameraFocus = true;
+            RefreshInstancePlacementList();
+            RefreshRendering();
+            StatusText = $"Copied {CellCount} rooms from {source.LandblockKey:X4} to {target:X4}. Save to keep the new dungeon.";
+            return true;
         }
 
         [RelayCommand]
@@ -2737,8 +2753,9 @@ namespace WorldBuilder.Editors.Dungeon {
         public void LoadDungeon(ushort landblockKey, ushort targetCellId = 0) {
             if (_scene == null || _dats == null) return;
 
-            CommandHistory.Clear();
+            ResetEditingState();
             _document = GetOrCreateDungeonDoc(landblockKey);
+            EditingContext.Document = _document;
             if (_document == null) {
                 StatusText = $"LB {landblockKey:X4}: Failed to create document";
                 HasDungeon = false;
@@ -2809,6 +2826,7 @@ namespace WorldBuilder.Editors.Dungeon {
             }
 
             if (RoomPalette != null) {
+                RoomPalette.CatalogBuilt -= OnCatalogBuilt;
                 RoomPalette.RoomSelected -= OnRoomSelected;
                 RoomPalette.PrefabSelected -= OnPrefabSelected;
                 RoomPalette.PrefabHoverChanged -= OnPrefabHoverChanged;

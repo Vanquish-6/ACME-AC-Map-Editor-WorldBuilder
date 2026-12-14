@@ -107,7 +107,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 }
             });
 
-            _allSurfaceIds = ids;
+            _allSurfaceIds = ids.Union(_customSurfaceIds).OrderBy(id => id).ToArray();
             Status = $"{ids.Length} surfaces loaded";
 
             Dispatcher.UIThread.Post(ApplyFilter);
@@ -229,7 +229,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 AllowMultiple = false,
                 FileTypeFilter = new[] {
                     new FilePickerFileType("Image Files") {
-                        Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp" }
+                        Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tga", "*.webp" }
                     }
                 }
             });
@@ -246,12 +246,12 @@ namespace WorldBuilder.Editors.Dungeon {
                 var combined = new HashSet<uint>(_allSurfaceIds);
                 combined.UnionWith(_customSurfaceIds);
                 _allSurfaceIds = combined.OrderBy(id => id).ToArray();
-                ApplyFilter();
-
-                Console.WriteLine($"[SurfaceBrowser] Imported custom surface: {name} (0x{entry.SurfaceGid:X8})");
+                ShowCustomOnly = true;
+                SearchText = $"0x{entry.SurfaceGid:X8}";
+                Status = $"Imported {name} ({entry.Width}×{entry.Height}). Select it to apply.";
             }
             catch (Exception ex) {
-                Console.WriteLine($"[SurfaceBrowser] Failed to import surface: {ex.Message}");
+                Status = $"Import failed. {ex.Message}";
             }
         }
 
@@ -261,7 +261,7 @@ namespace WorldBuilder.Editors.Dungeon {
             if (ShowFavoritesOnly) {
                 surfaces = _favoriteSurfaceIds.OrderBy(id => id);
             }
-            else if (ShowCustomOnly && _customSurfaceIds.Length > 0) {
+            else if (ShowCustomOnly) {
                 surfaces = _customSurfaceIds;
             }
             else if (ShowCurrentCellOnly && _currentCellSurfaceIds.Length > 0) {

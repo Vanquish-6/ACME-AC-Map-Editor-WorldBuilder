@@ -21,85 +21,80 @@ namespace WorldBuilder.Editors.Dungeon {
             public int TotalPortals;
         }
 
-        private static readonly string KnowledgePath = Path.Combine(
+        // DAT-derived geometry and links are specific to the active project and era.
+        // Keep only the most recently used catalog resident.
+        internal static string CacheDirectory(IDatReaderWriter dats) => Path.Combine(
             System.Environment.GetFolderPath(System.Environment.SpecialFolder.LocalApplicationData),
-            "ACME WorldBuilder", "dungeon_knowledge.json");
+            "ACME WorldBuilder", "Dungeons", dats.CacheNamespace);
 
         private static readonly object CacheLock = new();
         private static DungeonKnowledgeBase? _memoryCache;
+        private static string? _cachePath;
 
-        public static DungeonKnowledgeBase? LoadCached() {
+        // A project can replace its base DATs in place. Keep the project's
+        // favorites in the same folder, but invalidate derived geometry.
+        internal static string SourceStamp(IDatReaderWriter dats) {
+            if (string.IsNullOrWhiteSpace(dats.DatDirectory)) return "virtual";
+            return string.Join("|", DatProjectModeInfo.GetRequiredFiles(dats.Mode).Select(name => {
+                var file = new FileInfo(Path.Combine(dats.DatDirectory, name));
+                return file.Exists ? $"{file.Length:X}-{file.LastWriteTimeUtc.Ticks:X}" : "-";
+            }));
+        }
+
+        public static DungeonKnowledgeBase? LoadCached(IDatReaderWriter? dats) {
+            if (dats == null) return null;
+            var path = Path.Combine(CacheDirectory(dats), "dungeon_knowledge.json");
             lock (CacheLock) {
-                if (_memoryCache != null)
-                    return _memoryCache;
-            try {
-                if (!File.Exists(KnowledgePath)) return null;
-                var json = File.ReadAllText(KnowledgePath);
-                var kb = JsonSerializer.Deserialize<DungeonKnowledgeBase>(json, new JsonSerializerOptions {
-                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-                });
-                if (kb != null && kb.Version < DungeonKnowledgeBase.CurrentVersion) {
-                    Console.WriteLine($"[DungeonKnowledge] Stale knowledge base (v{kb.Version}, need v{DungeonKnowledgeBase.CurrentVersion}) — deleting for rebuild");
-                    try { File.Delete(KnowledgePath); } catch { }
+                try {
+                    var stamp = SourceStamp(dats);
+                    if (_cachePath == path && _memoryCache?.SourceStamp == stamp) return _memoryCache;
+                    if (!File.Exists(path)) return null;
+                    using var stream = File.OpenRead(path);
+                    var kb = JsonSerializer.Deserialize<DungeonKnowledgeBase>(stream,
+                        new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                    // Empty collections are valid for smaller custom worlds.
+                    // Missing or incomplete collections must trigger a new scan.
+                    if (kb == null || kb.Version != DungeonKnowledgeBase.CurrentVersion || kb.SourceStamp != stamp ||
+                        kb.Edges?.Count != kb.TotalEdges || kb.Prefabs?.Count != kb.TotalPrefabs ||
+                        kb.Catalog?.Count != kb.TotalCatalogRooms || kb.Templates?.Count != kb.TotalTemplates ||
+                        kb.RoomStatics == null || kb.DeadEndIndex == null || kb.StyleThemes == null) return null;
+                    _cachePath = path;
+                    _memoryCache = kb;
+                    return kb;
+                }
+                catch (Exception ex) {
+                    Console.WriteLine($"[DungeonKnowledge] Rebuilding unreadable catalog: {ex.Message}");
                     return null;
                 }
-                    _memoryCache = kb;
-                return kb;
-            }
-            catch { return null; }
             }
         }
 
-        /// <summary>True if the cached KB exists and is up to date. Does not parse the 37MB file.</summary>
-        public static bool IsCachedValid() {
+        private static void Save(IDatReaderWriter dats, DungeonKnowledgeBase kb) {
+            var dir = CacheDirectory(dats);
+            var path = Path.Combine(dir, "dungeon_knowledge.json");
             lock (CacheLock) {
-                if (_memoryCache != null)
-                    return _memoryCache.Version >= DungeonKnowledgeBase.CurrentVersion && _memoryCache.Prefabs.Count >= 100;
-            }
-            try {
-                if (!File.Exists(KnowledgePath)) return false;
-                using var reader = new StreamReader(KnowledgePath);
-                var head = new System.Text.StringBuilder();
-                for (int i = 0; i < 12 && !reader.EndOfStream; i++)
-                    head.AppendLine(reader.ReadLine());
-                var text = head.ToString();
-                const string marker = "\"version\"";
-                int at = text.IndexOf(marker, StringComparison.Ordinal);
-                if (at < 0) return false;
-                int colon = text.IndexOf(':', at + marker.Length);
-                if (colon < 0) return false;
-                int start = colon + 1;
-                while (start < text.Length && (text[start] == ' ' || text[start] == '\r' || text[start] == '\n'))
-                    start++;
-                int end = start;
-                while (end < text.Length && char.IsDigit(text[end]))
-                    end++;
-                if (end == start) return false;
-                return int.TryParse(text[start..end], out int version) && version >= DungeonKnowledgeBase.CurrentVersion;
-            }
-            catch { return false; }
-        }
-
-        public static void Save(DungeonKnowledgeBase kb) {
-            try {
-                var dir = Path.GetDirectoryName(KnowledgePath);
-                if (dir != null) Directory.CreateDirectory(dir);
-                var json = JsonSerializer.Serialize(kb, new JsonSerializerOptions {
-                    WriteIndented = true,
-                    PropertyNamingPolicy = JsonNamingPolicy.CamelCase
-                });
-                File.WriteAllText(KnowledgePath, json);
-                lock (CacheLock) {
-                    _memoryCache = kb;
+                _cachePath = path;
+                _memoryCache = kb;
+                var temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+                try {
+                    Directory.CreateDirectory(dir);
+                    using (var stream = File.Create(temporary))
+                        JsonSerializer.Serialize(stream, kb,
+                            new JsonSerializerOptions { PropertyNamingPolicy = JsonNamingPolicy.CamelCase });
+                    File.Move(temporary, path, overwrite: true);
                 }
-            }
-            catch (Exception ex) {
-                Console.WriteLine($"[DungeonKnowledge] Save error: {ex.Message}");
+                catch (Exception ex) {
+                    Console.WriteLine($"[DungeonKnowledge] Save error: {ex.Message}");
+                    try { File.Delete(temporary); } catch (Exception cleanup) {
+                        Console.WriteLine($"[DungeonKnowledge] Temporary file cleanup failed: {cleanup.Message}");
+                    }
+                }
             }
         }
 
         public static DungeonKnowledgeBase Build(IDatReaderWriter dats) {
             Console.WriteLine("[DungeonKnowledge] Building knowledge base from DAT...");
+            var sourceStamp = SourceStamp(dats);
 
             var edgeCounts = new Dictionary<string, (AdjacencyEdge edge, int count)>();
             var allPrefabs = new List<DungeonPrefab>();
@@ -112,7 +107,8 @@ namespace WorldBuilder.Editors.Dungeon {
             // Collect full dungeon graph structures as templates
             var templates = new List<DungeonTemplate>();
 
-            var lbiIds = GetDungeonLandblockIds(dats);
+            using var scan = new DungeonCellScan(dats);
+            var lbiIds = GetDungeonLandblockIds(dats, scan);
             Console.WriteLine($"[DungeonKnowledge] Scanning {lbiIds.Length} dungeon landblocks...");
 
             var dungeonNameLookup = new Dictionary<ushort, string>();
@@ -127,7 +123,7 @@ namespace WorldBuilder.Editors.Dungeon {
             for (int li = 0; li < totalLbiIds; li++) {
                 try {
                 var lbiId = lbiIds[li];
-                if (!dats.TryGet<LandBlockInfo>(lbiId, out var lbi) || lbi.NumCells == 0) continue;
+                if (!scan.TryGet<LandBlockInfo>(lbiId, out var lbi) || lbi.NumCells == 0) continue;
                 bool hasBuildings = lbi.Buildings != null && lbi.Buildings.Count > 0;
                 int buildingCount = lbi.Buildings?.Count ?? 0;
                 uint lbId = lbiId >> 16;
@@ -136,7 +132,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 for (uint i = 0; i < lbi.NumCells; i++) {
                     ushort cellNum = (ushort)(0x0100 + i);
                     uint cellId = (lbId << 16) | cellNum;
-                    if (dats.TryGet<EnvCell>(cellId, out var ec))
+                    if (scan.TryGet<EnvCell>(cellId, out var ec))
                         cells[cellNum] = ec;
                 }
 
@@ -176,7 +172,7 @@ namespace WorldBuilder.Editors.Dungeon {
             foreach (var entry in Lib.LocationDatabase.Dungeons) {
                 var lbKey = entry.LandblockId;
                 if (scannedLandblocks.Contains(lbKey)) continue;
-                if (!TryCollectDungeonCellsFromStartCell(dats, entry.CellId, out var cells)) continue;
+                if (!TryCollectDungeonCellsFromStartCell(scan, entry.CellId, out var cells)) continue;
                 if (cells.Count < 2) continue;
 
                 var componentKey = $"{lbKey:X4}:{string.Join(',', cells.Keys.OrderBy(k => k))}";
@@ -185,7 +181,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 uint lbiId = ((uint)lbKey << 16) | 0xFFFE;
                 bool hasBuildings = false;
                 int buildingCount = 0;
-                if (dats.TryGet<LandBlockInfo>(lbiId, out var lbi)) {
+                if (scan.TryGet<LandBlockInfo>(lbiId, out var lbi)) {
                     hasBuildings = lbi.Buildings != null && lbi.Buildings.Count > 0;
                     buildingCount = lbi.Buildings?.Count ?? 0;
                 }
@@ -208,7 +204,7 @@ namespace WorldBuilder.Editors.Dungeon {
             // Additional fallback for building-linked interiors: some dungeon entry points
             // live on building portals rather than as directly readable start cells.
             foreach (var lbiId in lbiIds) {
-                if (!dats.TryGet<LandBlockInfo>(lbiId, out var lbi)) continue;
+                if (!scan.TryGet<LandBlockInfo>(lbiId, out var lbi)) continue;
                 if (lbi.Buildings == null || lbi.Buildings.Count == 0) continue;
 
                 ushort lbKey = (ushort)((lbiId >> 16) & 0xFFFF);
@@ -229,7 +225,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 }
 
                 if (seedCellNums.Count == 0) continue;
-                if (!TryCollectDungeonCellsFromStartCells(dats, (uint)lbKey, seedCellNums, out var cells)) continue;
+                if (!TryCollectDungeonCellsFromStartCells(scan, (uint)lbKey, seedCellNums, out var cells)) continue;
                 if (cells.Count < 2) continue;
 
                 var componentKey = $"{lbKey:X4}:{string.Join(',', cells.Keys.OrderBy(k => k))}";
@@ -321,11 +317,13 @@ namespace WorldBuilder.Editors.Dungeon {
 
             var kb = new DungeonKnowledgeBase {
                 Version = DungeonKnowledgeBase.CurrentVersion,
+                SourceStamp = sourceStamp,
                 AnalyzedAt = DateTime.UtcNow,
                 DungeonsScanned = dungeonsScanned,
                 TotalEdges = edges.Count,
                 TotalPrefabs = uniquePrefabs.Count,
                 TotalCatalogRooms = catalog.Count,
+                TotalTemplates = templates.Count,
                 GridStepH = gridConstants.h,
                 GridStepV = gridConstants.v,
                 Edges = edges,
@@ -338,7 +336,9 @@ namespace WorldBuilder.Editors.Dungeon {
             };
 
             SanitizeForJson(kb);
-            Save(kb);
+            if (sourceStamp != SourceStamp(dats))
+                throw new InvalidOperationException("The project DAT files changed during the scan. Rebuild the room catalog.");
+            Save(dats, kb);
             return kb;
         }
 
@@ -385,14 +385,14 @@ namespace WorldBuilder.Editors.Dungeon {
             }
         }
 
-        private static uint[] GetDungeonLandblockIds(IDatReaderWriter dats) {
+        private static uint[] GetDungeonLandblockIds(IDatReaderWriter dats, DungeonCellScan scan) {
             var lbiIds = dats.GetAllIdsOfType<LandBlockInfo>().ToArray();
             if (lbiIds.Length == 0) {
                 var brute = new List<uint>();
                 for (uint x = 0; x < 256; x++) {
                     for (uint y = 0; y < 256; y++) {
                         var infoId = ((x << 8) | y) << 16 | 0xFFFE;
-                        if (dats.TryGet<LandBlockInfo>(infoId, out var lbi) && lbi.NumCells > 0)
+                        if (scan.TryGet<LandBlockInfo>(infoId, out var lbi) && lbi.NumCells > 0)
                             brute.Add(infoId);
                     }
                 }
@@ -451,7 +451,7 @@ namespace WorldBuilder.Editors.Dungeon {
         }
 
         private static bool TryCollectDungeonCellsFromStartCell(
-            IDatReaderWriter dats,
+            DungeonCellScan scan,
             uint startCellId,
             out Dictionary<ushort, EnvCell> cells) {
 
@@ -459,11 +459,11 @@ namespace WorldBuilder.Editors.Dungeon {
             uint lbId = startCellId >> 16;
             ushort startCellNum = (ushort)(startCellId & 0xFFFF);
             if (startCellNum == 0 || startCellNum == ushort.MaxValue) return false;
-            return TryCollectDungeonCellsFromStartCells(dats, lbId, new[] { startCellNum }, out cells);
+            return TryCollectDungeonCellsFromStartCells(scan, lbId, new[] { startCellNum }, out cells);
         }
 
         private static bool TryCollectDungeonCellsFromStartCells(
-            IDatReaderWriter dats,
+            DungeonCellScan scan,
             uint lbId,
             IEnumerable<ushort> startCellNums,
             out Dictionary<ushort, EnvCell> cells) {
@@ -482,7 +482,7 @@ namespace WorldBuilder.Editors.Dungeon {
             while (queue.Count > 0 && cells.Count < 2048) {
                 var cellNum = queue.Dequeue();
                 uint cellId = (lbId << 16) | cellNum;
-                if (!dats.TryGet<EnvCell>(cellId, out var ec)) continue;
+                if (!scan.TryGet<EnvCell>(cellId, out var ec)) continue;
                 if (!cells.TryAdd(cellNum, ec)) continue;
 
                 if (ec.CellPortals == null) continue;
@@ -1141,7 +1141,7 @@ namespace WorldBuilder.Editors.Dungeon {
             for (int i = 0; i < cellNums.Count; i++) adj[i] = new List<int>();
 
             var connections = new List<TemplateConnection>();
-            var drawnEdges = new HashSet<(int, int)>();
+            var drawnEdges = new HashSet<(int, ushort, int, ushort)>();
 
             foreach (var cn in cellNums) {
                 var ec = cells[cn];
@@ -1153,11 +1153,14 @@ namespace WorldBuilder.Editors.Dungeon {
                     if (!adj[myIdx].Contains(otherIdx)) adj[myIdx].Add(otherIdx);
                     if (!adj[otherIdx].Contains(myIdx)) adj[otherIdx].Add(myIdx);
 
-                    var edgeKey = (Math.Min(myIdx, otherIdx), Math.Max(myIdx, otherIdx));
-                    if (!drawnEdges.Add(edgeKey)) continue;
                     ushort resolvedOtherPoly = (ushort)portal.OtherPortalId;
                     if (cells.TryGetValue(portal.OtherCellId, out var otherCellForResolve))
                         resolvedOtherPoly = ResolveOtherPortalId(portal, otherCellForResolve, dats);
+                    // Preserve parallel openings between the same rooms while deduplicating return links.
+                    var edgeKey = myIdx < otherIdx
+                        ? (myIdx, portal.PolygonId, otherIdx, resolvedOtherPoly)
+                        : (otherIdx, resolvedOtherPoly, myIdx, portal.PolygonId);
+                    if (!drawnEdges.Add(edgeKey)) continue;
                     connections.Add(new TemplateConnection {
                         NodeA = myIdx,
                         PolyIdA = (ushort)portal.PolygonId,
@@ -1184,7 +1187,7 @@ namespace WorldBuilder.Editors.Dungeon {
             if (visited.Count != cellNums.Count) return null;
 
             int branchCount = adj.Values.Count(neighbors => neighbors.Count >= 3);
-            bool hasCycles = connections.Count > cellNums.Count - 1;
+            bool hasCycles = adj.Values.Sum(n => n.Count) / 2 > cellNums.Count - 1;
             string graphType = hasCycles ? "Complex" : branchCount == 0 ? "Linear" : "Tree";
 
             var entry = cells[entryCell];

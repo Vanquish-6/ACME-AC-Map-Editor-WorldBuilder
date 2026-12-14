@@ -121,7 +121,7 @@ namespace WorldBuilder.Editors.Dungeon {
                 return new List<ushort>(room.DefaultSurfaces);
 
             // Try KB catalog for real surfaces from scanned dungeons
-            var kb = DungeonKnowledgeBuilder.LoadCached();
+            var kb = DungeonKnowledgeBuilder.LoadCached(Dats);
             if (kb != null) {
                 var cr = kb.Catalog.FirstOrDefault(c => c.EnvId == room.EnvironmentId && c.CellStruct == room.CellStructureIndex);
                 if (cr != null && cr.SampleSurfaces.Count > 0) {

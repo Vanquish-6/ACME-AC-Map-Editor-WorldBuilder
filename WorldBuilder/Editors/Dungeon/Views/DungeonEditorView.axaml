@@ -143,18 +143,21 @@
                                 <MenuFlyout Placement="BottomEdgeAlignedLeft">
                                     <MenuItem Header="Generate..." Command="{Binding GenerateDungeonCommand}"
                                               ToolTip.Tip="Build a new dungeon from proven retail room connections." />
-                                    <MenuItem Header="Start from template..." Command="{Binding StartFromTemplateCommand}"
-                                              ToolTip.Tip="Copy a retail dungeon into a new landblock." />
+                                    <MenuItem Header="Browse blueprints..." Command="{Binding StartFromTemplateCommand}"
+                                              ToolTip.Tip="Search and preview DAT dungeons. Copy rooms with or without objects." />
                                     <MenuItem Header="New at landblock..." Command="{Binding NewDungeonAtLandblockCommand}"
                                               ToolTip.Tip="Create an empty dungeon at a specific landblock ID." />
                                     <Separator />
                                     <MenuItem Header="Cap all open doorways" Command="{Binding CapAllOpenPortalsCommand}"
                                               ToolTip.Tip="Seal every open doorway with a dead-end room." />
+                                    <MenuItem Header="Rebuild room catalog" Command="{Binding AnalyzeRoomsCommand}" />
                                     <MenuItem Header="Validate" Command="{Binding ValidateDungeonCommand}"
                                               ToolTip.Tip="Run comprehensive validation checks." />
                                     <MenuItem Header="Compute visibility" Command="{Binding ComputeVisibilityCommand}"
                                               ToolTip.Tip="Compute VisibleCells (stab lists) for all cells." />
                                     <Separator />
+                                    <MenuItem Header="Save selected rooms as a piece" Command="{Binding SaveSelectionAsPrefabCommand}"
+                                              IsEnabled="{Binding HasSelectedCell}" />
                                     <MenuItem Header="Favorite individual pieces" Command="{Binding FavoriteDungeonPiecesCommand}"
                                               ToolTip.Tip="Favorite corridors and rooms from this dungeon for generation." />
                                     <MenuItem Header="Favorite as whole dungeon" Command="{Binding FavoriteDungeonWholeCommand}"
@@ -380,28 +383,36 @@
                                         HorizontalContentAlignment="Center" />
                                 <StackPanel Orientation="Horizontal" Spacing="8" HorizontalAlignment="Center">
                                     <Button Classes="ghost" Content="Open" Command="{Binding OpenLandblockCommand}" />
+                                    <Button Classes="ghost" Content="Blueprints" Command="{Binding StartFromTemplateCommand}" />
                                     <Button Classes="ghost" Content="Generate" Command="{Binding GenerateDungeonCommand}" />
                                 </StackPanel>
                                 <TextBlock Classes="hint"
-                                           Text="Need a copy of a retail dungeon? Use Build → Start from template."
+                                           Text="Preview a blueprint or roll a new layout before placing it."
                                            TextAlignment="Center" />
                             </StackPanel>
                         </Border>
                     </Border>
 
-                    <Border Background="#990a0614" IsVisible="{Binding NeedsFirstRoom}" IsHitTestVisible="False">
-                        <Border Classes="acme-card" HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="400">
-                            <StackPanel Spacing="8">
-                                <TextBlock Text="Start with a hallway"
-                                           FontSize="18"
-                                           FontWeight="SemiBold"
-                                           Foreground="#d8d0ec"
-                                           HorizontalAlignment="Center" />
-                                <TextBlock Classes="muted"
-                                           Text="Click a hallway on the left. It appears here. Then click a doorway so it turns yellow, hover a room to preview, and click to place."
-                                           TextAlignment="Center" />
-                            </StackPanel>
-                        </Border>
+                    <Border Classes="acme-card" IsVisible="{Binding NeedsFirstRoom}"
+                            HorizontalAlignment="Center" VerticalAlignment="Center" MaxWidth="400" Margin="8">
+                        <StackPanel Spacing="10">
+                            <TextBlock Text="Place your first room"
+                                       FontSize="18" FontWeight="SemiBold" Foreground="#d8d0ec"
+                                       HorizontalAlignment="Center" />
+                            <TextBlock Classes="muted" TextWrapping="Wrap" TextAlignment="Center"
+                                       Text="Click a piece on the left to place it here, or preview a complete dungeon." />
+                            <WrapPanel HorizontalAlignment="Center">
+                                <Button Classes="ghost" Content="Show pieces" Margin="3"
+                                        ToolTip.Tip="Reopen Pieces and clear search and filters"
+                                        Command="{Binding ShowStarterPiecesCommand}" />
+                                <Button Classes="primary" Content="Blueprints" Margin="3"
+                                        Command="{Binding StartFromTemplateCommand}" />
+                                <Button Classes="ghost" Content="Generate" Margin="3"
+                                        Command="{Binding GenerateDungeonCommand}" />
+                            </WrapPanel>
+                            <TextBlock Text="{Binding RoomPalette.StatusText}" TextWrapping="Wrap" TextAlignment="Center"
+                                       Foreground="#aa9ec9" FontSize="12" />
+                        </StackPanel>
                     </Border>
 
                     <Border VerticalAlignment="Bottom"

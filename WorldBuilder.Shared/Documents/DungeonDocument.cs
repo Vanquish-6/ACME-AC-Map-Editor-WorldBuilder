@@ -118,15 +118,26 @@ namespace WorldBuilder.Shared.Documents {
 
         protected override bool LoadFromProjectionInternal(byte[] projection) {
             try {
-                _data = MemoryPackSerializer.Deserialize<DungeonData>(projection) ?? new();
+                var data = MemoryPackSerializer.Deserialize<DungeonData>(projection);
+                if (data?.Cells == null || data.InstancePlacements == null ||
+                    data.Cells.Any(c => c == null || c.CellPortals == null || c.Surfaces == null ||
+                        c.VisibleCells == null || c.StaticObjects == null || c.StaticObjects.Any(s => s == null) ||
+                        c.CellPortals.Any(p => p == null)) || data.InstancePlacements.Any(p => p == null)) {
+                    _logger.LogError("[DungeonDoc] Incomplete dungeon projection {Id}", Id);
+                    return false;
+                }
+                if (data.LandblockKey != 0 && Id.StartsWith("dungeon_", StringComparison.OrdinalIgnoreCase) &&
+                    !Id.Equals($"dungeon_{data.LandblockKey:X4}", StringComparison.OrdinalIgnoreCase)) {
+                    _logger.LogError("[DungeonDoc] Projection key does not match {Id}", Id);
+                    return false;
+                }
+                _data = data;
             }
-            catch (MemoryPack.MemoryPackSerializationException) {
-                _logger.LogWarning("[DungeonDoc] Project cache has incompatible format (schema changed), will reload from DAT");
-                _data = new();
+            catch (MemoryPack.MemoryPackSerializationException ex) {
+                _logger.LogError(ex, "[DungeonDoc] Could not read dungeon projection {Id}", Id);
+                return false;
             }
-            if (Cells.Count > 0) {
-                _nextCellNumber = (ushort)(Cells.Max(c => c.CellNumber) + 1);
-            }
+            _nextCellNumber = Cells.Count > 0 ? (ushort)(Cells.Max(c => c.CellNumber) + 1) : (ushort)0x0100;
             _recycledCellNumbers.Clear();
             return true;
         }
@@ -157,55 +168,77 @@ namespace WorldBuilder.Shared.Documents {
             uint lbEntryId = (lbId << 16) | 0xFFFF;
             uint lbiId = (lbId << 16) | 0xFFFE;
 
-            // Step 1: Ensure a LandBlock (0xFFFF) terrain entry exists.
-            // Existing outdoor landblocks already have one; empty ones need a stub.
-            bool hasLandBlock = datwriter.TryGet<LandBlock>(lbEntryId, out _);
-            if (!hasLandBlock) {
-                var lb = new LandBlock { Id = lbEntryId };
-                if (!datwriter.TrySave(lb, iteration)) {
-                    _logger.LogError("[DungeonDoc] Failed to create LandBlock 0x{Id:X8}", lbEntryId);
+            // Never treat a present but unreadable record as an empty destination.
+            bool hasLandBlock = datwriter.TryGetLandblock(lbEntryId, out var lb);
+            bool isNewLbi = !datwriter.TryGet<LandBlockInfo>(lbiId, out var lbi);
+            if ((!hasLandBlock && datwriter.ContainsFile(DatArchive.Cell, lbEntryId)) ||
+                (isNewLbi && datwriter.ContainsFile(DatArchive.Cell, lbiId))) {
+                _logger.LogError("[DungeonDoc] Could not read existing landblock data for {LB:X4}", LandblockKey);
+                return Task.FromResult(false);
+            }
+            if (isNewLbi) lbi = new LandBlockInfo { Id = lbiId };
+            uint prevNumCells = lbi.NumCells;
+            int existingBuildings = lbi.Buildings.Count;
+            int existingObjects = lbi.Objects.Count;
+
+            var originals = new Dictionary<uint, EnvCell>();
+            foreach (var dc in Cells) {
+                var id = (lbId << 16) | dc.CellNumber;
+                if (datwriter.TryGet<EnvCell>(id, out var existing)) originals.Add(id, existing);
+                else if (datwriter.ContainsFile(DatArchive.Cell, id)) {
+                    _logger.LogError("[DungeonDoc] Refusing to overwrite unreadable cell {Id:X8}", id);
                     return Task.FromResult(false);
                 }
-                _logger.LogInformation("[DungeonDoc] Created new LandBlock 0x{Id:X8} (dungeon-only landblock, no prior terrain)", lbEntryId);
             }
 
-            // Step 2: Get or create LandBlockInfo (0xFFFE).
-            // If it exists (landblock has buildings/objects), preserve them — only update NumCells.
-            bool isNewLbi = !datwriter.TryGet<LandBlockInfo>(lbiId, out var lbi);
-            if (isNewLbi) {
-                lbi = new LandBlockInfo { Id = lbiId };
-            }
-            uint prevNumCells = lbi.NumCells;
-            int existingBuildings = lbi.Buildings?.Count ?? 0;
-            int existingObjects = lbi.Objects?.Count ?? 0;
-
-            // Step 2.5: Auto-compute VisibleCells (stab lists) if any are empty
-            bool anyEmpty = Cells.Any(c => c.VisibleCells.Count == 0);
-            if (anyEmpty) {
-                int updated = ComputeVisibleCells();
-                _logger.LogInformation("[DungeonDoc] Auto-computed VisibleCells for {Updated}/{Total} cells before export", updated, Cells.Count);
-            }
-
-            // Step 2.6: Ensure portal flags (PortalSide) are correct before export.
-            // The AC client uses portal_side to determine which half-space of the
-            // portal polygon plane is the cell interior. Incorrect values cause
-            // broken rendering and traversal.
-            int flagsFixed = RecomputePortalFlags(datwriter);
-            if (flagsFixed > 0)
-                _logger.LogInformation("[DungeonDoc] Fixed {Count} portal flag(s) before export", flagsFixed);
-
-            // Step 3: Save all EnvCells
+            // An edit to furnishings or textures must not rewrite the original layout.
+            // Both eras have valid cells with fewer doors than their structure lists.
             var envCells = ToEnvCells(forDatExport: true);
-            SanitizePortalTopologyForExport(datwriter, envCells);
-            SanitizeEnvCellSurfacesForExport(datwriter, envCells);
-            SanitizeEnvCellStaticsForExport(datwriter, envCells);
-            ReorderCellPortalsToMatchCellStruct(datwriter, envCells);
-            RewriteOtherPortalIndices(envCells);
-            PopulateVisibilityStabs(envCells);
+            bool originalLayout = envCells.All(c => originals.TryGetValue(c.Id, out var old) && SameLayout(c, old));
+            if (!originalLayout) {
+                if (Cells.Any(c => c.VisibleCells.Count == 0)) ComputeVisibleCells();
+                RecomputePortalFlags(datwriter);
+                envCells = ToEnvCells(forDatExport: true);
+                if (!SanitizePortalTopologyForExport(datwriter, envCells)) return Task.FromResult(false);
+                SanitizeEnvCellSurfacesForExport(datwriter, envCells);
+                ReorderCellPortalsToMatchCellStruct(datwriter, envCells);
+                if (!RewriteOtherPortalIndices(envCells)) return Task.FromResult(false);
+            }
+
+            // VisibleCells already stores visibility. StaticObjects is for authored objects
+            // only. Inserting cell IDs here creates fake objects and inflates every export.
+            foreach (var cell in envCells) {
+                if (cell.CellPortals.Count > byte.MaxValue || cell.Surfaces.Count > byte.MaxValue ||
+                    cell.VisibleCells.Count > ushort.MaxValue) {
+                    _logger.LogError("[DungeonDoc] Cell {Id:X8} exceeds the DAT field limits", cell.Id);
+                    return Task.FromResult(false);
+                }
+                if (originals.TryGetValue(cell.Id, out var old)) {
+                    cell.TrailingData = old.TrailingData;
+                    cell.IdEcho = old.IdEcho;
+                    // A present-but-zero restriction is different from an absent one.
+                    if (cell.RestrictionObj == old.RestrictionObj) {
+                        cell.RestrictionObjNullable = old.RestrictionObjNullable;
+                        cell.Flags |= old.Flags & (uint)EnvCellFlags.HasRestrictionObj;
+                    }
+                }
+            }
+
+            if (!hasLandBlock || !lb.HasObjects) {
+                if (!hasLandBlock) lb = new LandBlock { Id = lbEntryId, Terrain = new ushort[81], Height = new byte[81] };
+                lb.HasObjects = true;
+                if (!datwriter.TrySaveLandblock(lb, iteration)) {
+                    _logger.LogError("[DungeonDoc] Failed to save LandBlock 0x{Id:X8}", lbEntryId);
+                    return Task.FromResult(false);
+                }
+            }
+
             int saved = 0;
             foreach (var envCell in envCells) {
-                if (!datwriter.TrySave(envCell, iteration)) {
-                    _logger.LogError("[DungeonDoc] Failed to save EnvCell 0x{CellId:X8}", envCell.Id);
+                if (originals.TryGetValue(envCell.Id, out var old) && SameCell(envCell, old)) continue;
+                if (!datwriter.TrySave(envCell, iteration) ||
+                    !datwriter.TryGet<EnvCell>(envCell.Id, out var readback) || !SameCell(envCell, readback)) {
+                    _logger.LogError("[DungeonDoc] Could not write and verify EnvCell 0x{CellId:X8}", envCell.Id);
                     return Task.FromResult(false);
                 }
                 saved++;
@@ -225,7 +258,10 @@ namespace WorldBuilder.Shared.Documents {
             }
             lbi.NumCells = (uint)(maxCellNum - 0x00FF);
 
-            if (!datwriter.TrySave(lbi, iteration)) {
+            if ((prevNumCells != lbi.NumCells && !datwriter.TrySave(lbi, iteration)) ||
+                !datwriter.TryGet<LandBlockInfo>(lbiId, out var verified) ||
+                verified.NumCells != lbi.NumCells || verified.Buildings.Count != existingBuildings ||
+                verified.Objects.Count != existingObjects) {
                 _logger.LogError("[DungeonDoc] Failed to save LandBlockInfo 0x{InfoId:X8}", lbiId);
                 return Task.FromResult(false);
             }
@@ -238,108 +274,23 @@ namespace WorldBuilder.Shared.Documents {
                 lbiId, isNewLbi, prevNumCells, lbi.NumCells, existingBuildings, existingObjects,
                 lbEntryId, hasLandBlock);
 
-            // Diagnostic: compare with a known original dungeon's LBI and cell
-            uint refLbiId = 0x01D9FFFE;
-            if (datwriter.TryGet<LandBlockInfo>(refLbiId, out var refLbi)) {
-                string bldgInfo = "";
-                if (refLbi.Buildings?.Count > 0) {
-                    var b = refLbi.Buildings[0];
-                    string portalInfo = "";
-                    if (b.Portals?.Count > 0) {
-                        var p = b.Portals[0];
-                        var refStabs = p.StabList.Take(5).Select(s => $"0x{s:X4}");
-                        portalInfo = $" portal0=[other=0x{p.OtherCellId:X4},otherP={p.OtherPortalId},flags={p.Flags},stabs={p.StabList.Count} ids=[{string.Join(",", refStabs)}]]";
-                    }
-                    bldgInfo = $" bldg0=[model=0x{b.ModelId:X8},leaves={b.NumLeaves},portals={b.Portals?.Count ?? 0}{portalInfo}]";
-                }
-                _logger.LogInformation(
-                    "[DungeonDoc] REFERENCE LBI 0x{Id:X8}: numCells={NC}, buildings={BC}, objects={OC}{BldgInfo}",
-                    refLbiId, refLbi.NumCells, refLbi.Buildings?.Count ?? 0, refLbi.Objects?.Count ?? 0, bldgInfo);
-            }
-
-            // Binary format diagnostic: pack a reference cell and compare sizes
-            // to detect any field width mismatches between DatReaderWriter and the client
-            uint refCellId = 0x01D90100;
-            if (datwriter.TryGet<EnvCell>(refCellId, out var refCell)) {
-                int rawSize = -1;
-
-                var packed = DatNativeRecords.Pack(refCell);
-                int drwSize = packed.Length;
-
-                // Calculate expected client size manually:
-                // Header: 4(id)
-                // Flags: 4, CellId: 4, numSurf: 1, numPort: 1, numVis: 2
-                // Surfaces: 2*n, EnvId: 2, CellStruct: ?, Frame: 28
-                // Portals: 8*n, VisCells: 2*n
-                // Stabs (if flag 0x2): 4 + 32*n
-                // RestrictionObj (if flag 0x8): 4
-                int nSurf = refCell.Surfaces.Count;
-                int nPort = refCell.CellPortals.Count;
-                int nVis = refCell.VisibleCells.Count;
-                int nStab = refCell.StaticObjects.Count;
-                bool hasStabs = ((uint)refCell.Flags & 2) != 0;
-                bool hasRestrict = ((uint)refCell.Flags & 8) != 0;
-
-                int expectedWith2 = 4 + 4 + 4 + 1 + 1 + 2 + (2 * nSurf) + 2 + 2 + 28 +
-                    (8 * nPort) + (2 * nVis) +
-                    (hasStabs ? 4 + (32 * nStab) : 0) +
-                    (hasRestrict ? 4 : 0);
-                int expectedWith1 = expectedWith2 - 1;
-
-                _logger.LogInformation(
-                    "[DungeonDoc] BINARY FORMAT TEST cell 0x{Id:X8}: rawDatSize={Raw}, drwPackSize={DRW}, " +
-                    "expectedWith2ByteCS={Exp2}, expectedWith1ByteCS={Exp1} " +
-                    "(surfaces={S}, portals={P}, visCells={V}, stabs={St}, flags=0x{F:X})",
-                    refCellId, rawSize, drwSize, expectedWith2, expectedWith1,
-                    nSurf, nPort, nVis, nStab, (uint)refCell.Flags);
-            }
-
-            // Verify: read back first cell and LBI to confirm persistence
-            uint firstCellId = (lbId << 16) | 0x0100;
-            bool cellOk = datwriter.TryGet<EnvCell>(firstCellId, out var verifyCell);
-            bool lbiOk = datwriter.TryGet<LandBlockInfo>(lbiId, out var verifyLbi);
-            int verifyStabs = cellOk ? verifyCell!.StaticObjects?.Count ?? 0 : 0;
-            int verifyPortals = cellOk ? verifyCell!.CellPortals?.Count ?? 0 : 0;
-            int verifyVis = cellOk ? verifyCell!.VisibleCells?.Count ?? 0 : 0;
-            uint verifyFlags = cellOk ? (uint)verifyCell!.Flags : 0;
-            string stabSample = "";
-            if (cellOk && verifyCell!.StaticObjects?.Count > 0) {
-                var first3 = verifyCell.StaticObjects.Take(3).Select(s => $"0x{s.Id:X8}");
-                stabSample = $" stabIds=[{string.Join(",", first3)}]";
-            }
-            string ourPortalSample = "";
-            if (cellOk && verifyCell!.CellPortals?.Count > 0) {
-                var pSample = verifyCell.CellPortals.Take(3).Select(p =>
-                    $"poly={p.PolygonId}→cell=0x{p.OtherCellId:X4},otherP={p.OtherPortalId},flags={p.Flags}");
-                ourPortalSample = $" portals=[{string.Join(" | ", pSample)}]";
-            }
-            _logger.LogInformation(
-                "[DungeonDoc] Verify LB {LB:X4}: cell 0x{CellId:X8} exists={CellOk} (env=0x{Env:X4}, " +
-                "flags=0x{Flags:X}, portals={Portals}, visCells={Vis}, stabs={Stabs}{StabSample}{PortalSample}), " +
-                "LBI exists={LbiOk} (numCells={Num})",
-                LandblockKey, firstCellId, cellOk,
-                cellOk ? verifyCell!.EnvironmentId : 0,
-                verifyFlags, verifyPortals, verifyVis, verifyStabs, stabSample, ourPortalSample,
-                lbiOk,
-                lbiOk ? verifyLbi!.NumCells : 0);
-
-            // Verify second cell exists and log VisibleCells for first cell
-            uint secondCellId = (lbId << 16) | 0x0101;
-            bool cell2Ok = datwriter.TryGet<EnvCell>(secondCellId, out var verifyCell2);
-            string visListStr = "";
-            if (cellOk && verifyCell!.VisibleCells?.Count > 0) {
-                visListStr = string.Join(",", verifyCell.VisibleCells.Select(v => $"0x{v:X4}"));
-            }
-            _logger.LogInformation(
-                "[DungeonDoc] Cell2 0x{Id:X8} exists={Ok} (env=0x{Env:X4}, portals={P}), " +
-                "Cell1 visCells=[{VisList}]",
-                secondCellId, cell2Ok,
-                cell2Ok ? verifyCell2!.EnvironmentId : 0,
-                cell2Ok ? verifyCell2!.CellPortals?.Count ?? 0 : 0,
-                visListStr);
-
             return Task.FromResult(true);
         }
+
+        private static bool SameLayout(EnvCell a, EnvCell b) =>
+            a.Id == b.Id && (ushort)a.EnvironmentId == (ushort)b.EnvironmentId &&
+            a.CellStructure == b.CellStructure && a.Position.Origin == b.Position.Origin &&
+            a.Position.Orientation == b.Position.Orientation &&
+            a.CellPortals.Select(p => (p.PolygonId, p.OtherCellId, p.OtherPortalId, p.Flags)).SequenceEqual(
+                b.CellPortals.Select(p => (p.PolygonId, p.OtherCellId, p.OtherPortalId, p.Flags)));
+
+        private static bool SameCell(EnvCell a, EnvCell b) =>
+            SameLayout(a, b) && a.Flags == b.Flags && a.RestrictionObj == b.RestrictionObj &&
+            a.IdEcho == b.IdEcho && a.TrailingData.SequenceEqual(b.TrailingData) &&
+            a.Surfaces.Select(s => (ushort)s).SequenceEqual(b.Surfaces.Select(s => (ushort)s)) &&
+            a.VisibleCells.SequenceEqual(b.VisibleCells) &&
+            a.StaticObjects.Select(s => (s.Id, s.Frame.Origin, s.Frame.Orientation)).SequenceEqual(
+                b.StaticObjects.Select(s => (s.Id, s.Frame.Origin, s.Frame.Orientation)));
 
         private void SanitizeEnvCellSurfacesForExport(IDatReaderWriter datwriter, List<EnvCell> envCells) {
             uint? fallbackSurfaceId = ResolveFallbackSurfaceId(datwriter);
@@ -400,7 +351,7 @@ namespace WorldBuilder.Shared.Documents {
         private static uint? ResolveFallbackSurfaceId(IDatReaderWriter dats) {
             // Prefer the historical dungeon fallback.
             const uint preferred = 0x032A;
-            if (dats.TryGet<Surface>(preferred, out _)) return preferred;
+            if (dats.TryGet<Surface>(0x08000000 | preferred, out _)) return preferred;
 
             foreach (var id in dats.GetAllIdsOfType<Surface>()) {
                 if (dats.TryGet<Surface>(id, out _))
@@ -409,27 +360,7 @@ namespace WorldBuilder.Shared.Documents {
             return null;
         }
 
-        private void SanitizeEnvCellStaticsForExport(IDatReaderWriter datwriter, List<EnvCell> envCells) {
-            // Only strip stabs with a null/zero ID — those are definitively invalid and would crash
-            // the AC client.  Do NOT gate on TryGet<Setup>: the referenced setup may legitimately
-            // live in the base-game portal.dat rather than the project's portal.dat (e.g. vanilla AC
-            // static objects in a dungeon that is being re-exported to a custom DAT set).  Removing
-            // valid stab references based on DAT presence was the root cause of placed objects
-            // silently disappearing on every open-then-export cycle.
-            int removed = 0;
-            foreach (var envCell in envCells) {
-                if (envCell.StaticObjects == null || envCell.StaticObjects.Count == 0) continue;
-                int before = envCell.StaticObjects.Count;
-                envCell.StaticObjects.RemoveAll(stab => stab.Id == 0);
-                removed += before - envCell.StaticObjects.Count;
-            }
-
-            if (removed > 0) {
-                _logger.LogWarning("[DungeonDoc] Static sanitizer removed {Removed} zero-ID stab(s) before export", removed);
-            }
-        }
-
-        private void SanitizePortalTopologyForExport(IDatReaderWriter datwriter, List<EnvCell> envCells) {
+        private bool SanitizePortalTopologyForExport(IDatReaderWriter datwriter, List<EnvCell> envCells) {
             var byId = envCells.ToDictionary(c => c.Id, c => c);
             var validPortalPolys = new Dictionary<uint, HashSet<ushort>>();
             var validAllPolys = new Dictionary<uint, HashSet<ushort>>();
@@ -451,7 +382,7 @@ namespace WorldBuilder.Shared.Documents {
                 if (datwriter.TryGet<Acme.Dat.Environment>(envFileId, out var env) &&
                     env.Cells.TryGetValue(cell.CellStructure, out var cs)) {
                     if (cs.Portals != null) {
-                        foreach (var p in cs.Portals)
+                        foreach (var p in ResolvePortalPolygonIds(cs))
                             portalSet.Add(p);
                     }
                     if (cs.Polygons != null) {
@@ -479,7 +410,7 @@ namespace WorldBuilder.Shared.Documents {
                         continue;
                     }
                     uint otherId = (cell.Id & 0xFFFF0000u) | cp.OtherCellId;
-                    if (!byId.ContainsKey(otherId)) {
+                    if (cp.OtherCellId is not (0 or 0xFFFF) && !byId.ContainsKey(otherId)) {
                         removedDangling++;
                         continue;
                     }
@@ -495,6 +426,10 @@ namespace WorldBuilder.Shared.Documents {
                     uint otherId = (cell.Id & 0xFFFF0000u) | cp.OtherCellId;
                     if (!byId.TryGetValue(otherId, out var otherCell)) continue;
 
+                    // Already a DAT array index? A return link at that index is
+                    // authoritative and must not be duplicated on a different polygon.
+                    if (cp.OtherPortalId < otherCell.CellPortals.Count &&
+                        otherCell.CellPortals[cp.OtherPortalId].OtherCellId == (ushort)cell.Id) continue;
                     ushort otherPoly = (ushort)cp.OtherPortalId;
                     var (otherPortalPolys, otherAllPolys) = getPolySets(otherCell);
                     if (!otherAllPolys.Contains(otherPoly) || !otherPortalPolys.Contains(otherPoly))
@@ -520,59 +455,14 @@ namespace WorldBuilder.Shared.Documents {
                 }
             }
 
-            if (removedInvalidPoly > 0 || removedDuplicate > 0 || removedDangling > 0 || fixedBacklinks > 0) {
-                _logger.LogWarning(
-                    "[DungeonDoc] Portal sanitizer: removed invalidPoly={InvalidPoly}, duplicate={Duplicate}, dangling={Dangling}; addedBacklinks={Backlinks}",
-                    removedInvalidPoly, removedDuplicate, removedDangling, fixedBacklinks);
+            if (removedInvalidPoly > 0 || removedDuplicate > 0 || removedDangling > 0) {
+                _logger.LogError("[DungeonDoc] Export would drop doors (invalid={Invalid}, duplicates={Duplicates}, dangling={Dangling}). Check the target DAT and doorway links.",
+                    removedInvalidPoly, removedDuplicate, removedDangling);
+                return false;
             }
-        }
-
-        /// <summary>
-        /// Populates each EnvCell's StaticObjects (stab section, flag 0x2) with visibility
-        /// entries so the AC client can preload adjacent cells for portal rendering.
-        ///
-        /// The client's CEnvCell::grab_visible_cells iterates the stab_list (StaticObjects
-        /// section) and calls add_visible_cell(stab_list[i]) for each entry. This populates
-        /// the visible_cell_table used by GetVisible(), which GetOtherCell() uses to resolve
-        /// portal targets. Without stab entries, GetVisible returns NULL for all adjacent
-        /// cells and every portal renders as a black void.
-        ///
-        /// Each visibility entry is a Stab with Id = full 32-bit cell ID and
-        /// Frame = the referenced cell's position. The client tolerates non-cell IDs
-        /// (they silently fail to load), so actual static objects can coexist.
-        /// </summary>
-        private void PopulateVisibilityStabs(List<EnvCell> envCells) {
-            var cellPositions = envCells.ToDictionary(c => c.Id, c => c.Position);
-            int totalAdded = 0;
-
-            foreach (var cell in envCells) {
-                uint blockMask = cell.Id & 0xFFFF0000u;
-                var existingIds = new HashSet<uint>(cell.StaticObjects.Select(s => s.Id));
-
-                foreach (var visibleCellNum in cell.VisibleCells) {
-                    uint fullCellId = blockMask | visibleCellNum;
-                    if (fullCellId == cell.Id) continue;
-                    if (existingIds.Contains(fullCellId)) continue;
-
-                    if (!cellPositions.TryGetValue(fullCellId, out var pos))
-                        pos = new Frame();
-
-                    cell.StaticObjects.Add(new Stab {
-                        Id = fullCellId,
-                        Frame = pos
-                    });
-                    totalAdded++;
-                }
-
-                if (cell.StaticObjects.Count > 0)
-                    cell.Flags |= (uint)EnvCellFlags.HasStaticObjs;
-            }
-
-            if (totalAdded > 0) {
-                _logger.LogInformation(
-                    "[DungeonDoc] Visibility stabs: added {Count} cell-ID stab(s) for portal rendering preload",
-                    totalAdded);
-            }
+            if (fixedBacklinks != 0)
+                _logger.LogInformation("[DungeonDoc] Added {Count} reciprocal doorways", fixedBacklinks);
+            return true;
         }
 
         /// <summary>
@@ -677,16 +567,15 @@ namespace WorldBuilder.Shared.Documents {
         /// field, which causes out-of-bounds crashes when the polygon ID exceeds the
         /// portal count. This method must run after all portal additions/removals are final.
         /// </summary>
-        private void RewriteOtherPortalIndices(List<EnvCell> envCells) {
+        private bool RewriteOtherPortalIndices(List<EnvCell> envCells) {
             var byId = envCells.ToDictionary(c => c.Id, c => c);
             int rewritten = 0;
-            int clamped = 0;
 
             foreach (var cell in envCells) {
                 ushort cellNum = (ushort)(cell.Id & 0xFFFF);
 
                 foreach (var cp in cell.CellPortals) {
-                    if (cp.OtherCellId == 0xFFFF) continue;
+                    if (cp.OtherCellId is 0 or 0xFFFF) continue;
                     uint otherFullId = (cell.Id & 0xFFFF0000u) | cp.OtherCellId;
                     if (!byId.TryGetValue(otherFullId, out var otherCell)) continue;
 
@@ -712,26 +601,14 @@ namespace WorldBuilder.Shared.Documents {
                             rewritten++;
                         }
                     } else {
-                        // No backlink found — clamp to 0 to prevent out-of-bounds crash.
-                        // The client uses OtherPortalId as a direct array index into the
-                        // other cell's portals[]; leaving it as a polygon ID (e.g. 31)
-                        // when the other cell has only 2 portals causes a crash.
-                        if (otherCell.CellPortals.Count > 0) {
-                            cp.OtherPortalId = 0;
-                        }
-                        _logger.LogWarning(
-                            "[DungeonDoc] Portal index rewriter: no backlink found for cell 0x{CellId:X4} → 0x{OtherId:X4} (poly {Poly}), clamped OtherPortalId to 0",
-                            cellNum, cp.OtherCellId, (ushort)cp.PolygonId);
-                        clamped++;
+                        _logger.LogError("[DungeonDoc] Doorway from {From:X4} has no return link in {To:X4}", cellNum, cp.OtherCellId);
+                        return false;
                     }
                 }
             }
-
-            if (rewritten > 0 || clamped > 0) {
-                _logger.LogInformation(
-                    "[DungeonDoc] Portal index rewriter: fixed {Count} OtherPortalId value(s) (polygon ID → array index), clamped {Clamped} missing backlink(s)",
-                    rewritten, clamped);
-            }
+            if (rewritten > 0)
+                _logger.LogInformation("[DungeonDoc] Rewrote {Count} portal indices", rewritten);
+            return true;
         }
 
         /// <summary>
@@ -750,7 +627,7 @@ namespace WorldBuilder.Shared.Documents {
             uint lbId = LandblockKey;
             uint lbiId = (lbId << 16) | 0xFFFE;
 
-            if (!dats.TryGet<LandBlockInfo>(lbiId, out var lbi) || lbi.NumCells == 0)
+            if (!dats.TryGet<LandBlockInfo>(lbiId, out var lbi) || lbi.NumCells is 0 or > 0xFEFE)
                 return;
 
             for (uint i = 0; i < lbi.NumCells; i++) {
@@ -782,13 +659,14 @@ namespace WorldBuilder.Shared.Documents {
                     if (envCell.StaticObjects != null) {
                         uint blockPrefix = (uint)LandblockKey << 16;
                         foreach (var stab in envCell.StaticObjects) {
-                            // Skip visibility stabs injected by PopulateVisibilityStabs on a previous
+                            // Skip synthetic visibility objects inserted by a previous
                             // export.  They carry a full cell ID (same landblock prefix, cell number in
                             // the dungeon range [0x0100, 0xFFFD]) rather than a Setup DID.  They are
-                            // regenerated from VisibleCells on every export so storing them in the
+                            // already represented by VisibleCells, so storing them in the
                             // document would cause them to accumulate across round-trips.
                             uint stabLow = stab.Id & 0xFFFFu;
-                            if ((stab.Id & 0xFFFF0000u) == blockPrefix && stabLow >= 0x0100u && stabLow <= 0xFFFDu)
+                            if ((stab.Id & 0xFFFF0000u) == blockPrefix && stabLow >= 0x0100u && stabLow <= 0xFFFDu &&
+                                dc.VisibleCells.Contains((ushort)stabLow) && !dats.ContainsFile(DatArchive.Portal, stab.Id))
                                 continue;
 
                             var stabOrigin = stab.Frame.Origin;
@@ -917,6 +795,7 @@ namespace WorldBuilder.Shared.Documents {
                 var origin = dc.Origin;
                 var envCell = new EnvCell {
                     Id = fullCellId,
+                    IdEcho = fullCellId,
                     EnvironmentId = dc.EnvironmentId,
                     CellStructure = dc.CellStructure,
                     Flags = dc.Flags,
@@ -971,7 +850,10 @@ namespace WorldBuilder.Shared.Documents {
         /// </summary>
         /// <param name="startCellNum">First cell number to use. Pass 0x0100 for empty landblocks,
         /// or a higher value to avoid overwriting existing building cells.</param>
-        public void CopyFrom(DungeonDocument source, ushort startCellNum = 0x0100) {
+        public bool CopyFrom(DungeonDocument source, ushort startCellNum = 0x0100) {
+            if (ReferenceEquals(source, this) || source.Cells.Count == 0 ||
+                source.Cells.Select(c => c.CellNumber).Distinct().Count() != source.Cells.Count)
+                return false;
             // Clamp startCellNum to the valid EnvCell range.
             if (startCellNum < 0x0100) {
                 _logger.LogWarning(
@@ -987,10 +869,11 @@ namespace WorldBuilder.Shared.Documents {
                     "[DungeonDoc] CopyFrom: source has {Count} cells starting at 0x{Start:X4} which would " +
                     "overflow into reserved range (≥ 0xFFFE). Aborting copy.",
                     source.Cells.Count, startCellNum);
-                return;
+                return false;
             }
 
             Cells.Clear();
+            InstancePlacements.Clear();
             _nextCellNumber = startCellNum;
             _recycledCellNumbers.Clear();
 
@@ -1033,13 +916,22 @@ namespace WorldBuilder.Shared.Documents {
                     dc.StaticObjects.Add(new DungeonStabData {
                         Id = stab.Id,
                         Origin = stab.Origin,
-                        Orientation = stab.Orientation
+                        Orientation = stab.Orientation,
+                        Scale = stab.Scale
                     });
                 }
                 Cells.Add(dc);
             }
+            foreach (var placement in source.InstancePlacements) {
+                if (cellMap.TryGetValue(placement.CellNumber, out var mapped))
+                    InstancePlacements.Add(new DungeonInstancePlacement {
+                        CellNumber = mapped, WeenieClassId = placement.WeenieClassId,
+                        Origin = placement.Origin, Orientation = placement.Orientation
+                    });
+            }
             _nextCellNumber = nextNum;
             MarkDirty();
+            return true;
         }
 
         public enum ValidationSeverity { Info, Warning, Error }
@@ -1118,6 +1010,15 @@ namespace WorldBuilder.Shared.Documents {
             // CEnvironment::get_cellstruct() on it unconditionally; a null env results in
             // a null-pointer dereference inside find_env_collisions and point_in_cell.
             foreach (var cell in Cells) {
+                if (cell.Surfaces.Count > byte.MaxValue || cell.CellPortals.Count > byte.MaxValue ||
+                    cell.VisibleCells.Count > ushort.MaxValue)
+                    results.Add(new(ValidationSeverity.Error, $"Room 0x{cell.CellNumber:X4} exceeds the DAT limit of 255 surfaces, 255 doors or 65535 visible cells.", cell.CellNumber));
+                if (!float.IsFinite(cell.Origin.LengthSquared()) || !float.IsFinite(cell.Orientation.LengthSquared()) ||
+                    cell.Orientation.LengthSquared() < 1e-8f)
+                    results.Add(new(ValidationSeverity.Error, $"Room 0x{cell.CellNumber:X4} has an invalid position or rotation.", cell.CellNumber));
+                if (cell.StaticObjects.Any(s => s.Id == 0 || !float.IsFinite(s.Origin.LengthSquared()) ||
+                    !float.IsFinite(s.Orientation.LengthSquared()) || s.Orientation.LengthSquared() < 1e-8f))
+                    results.Add(new(ValidationSeverity.Error, $"Room 0x{cell.CellNumber:X4} contains an invalid object ID or transform.", cell.CellNumber));
                 if (cell.EnvironmentId == 0)
                     results.Add(new(ValidationSeverity.Error,
                         $"Cell 0x{cell.CellNumber:X4} has EnvironmentId 0. " +

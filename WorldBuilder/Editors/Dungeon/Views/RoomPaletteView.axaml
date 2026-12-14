@@ -63,20 +63,22 @@
                 Padding="6,4"
                 BorderBrush="#2a1d42"
                 BorderThickness="0,1,0,0">
-            <TextBlock Text="{Binding StatusText}"
-                       FontSize="10"
-                       Foreground="#5a4a6e" />
+            <StackPanel Spacing="6">
+                <TextBlock Text="{Binding StatusText}" TextWrapping="Wrap"
+                           FontSize="11" Foreground="#b9acd0" />
+                <Button Classes="ghost" Content="Show all pieces"
+                        Command="{Binding ResetPieceFiltersCommand}"
+                        IsVisible="{Binding CanResetPieceFilters}"
+                        FontSize="11" HorizontalAlignment="Left" Padding="6,2" />
+            </StackPanel>
         </Border>
 
         <!-- Building knowledge base indicator -->
-        <Border DockPanel.Dock="Top" Padding="12,16"
+        <Border DockPanel.Dock="Top" Padding="8,6"
                 Background="#1a0e30" IsVisible="{Binding IsBuildingKnowledgeBase}">
             <StackPanel Spacing="8" HorizontalAlignment="Center">
-                <TextBlock Text="Building Piece Catalog..."
-                           FontSize="14" FontWeight="SemiBold"
-                           Foreground="#4dbdbd" HorizontalAlignment="Center" />
                 <TextBlock Text="{Binding BuildingMessage}"
-                           FontSize="11" Foreground="#6a8a8a"
+                           FontSize="11" Foreground="#b9dfdf"
                            TextWrapping="Wrap" TextAlignment="Center"
                            HorizontalAlignment="Center" />
                 <ProgressBar IsIndeterminate="True" Height="4"
@@ -85,7 +87,7 @@
         </Border>
 
         <!-- Piece List (wrapping grid when panel is wide) -->
-        <ScrollViewer IsVisible="{Binding !IsBuildingKnowledgeBase}">
+        <ScrollViewer>
             <ItemsControl ItemsSource="{Binding PrefabEntries}" FontSize="11">
                 <ItemsControl.ItemsPanel>
                     <ItemsPanelTemplate>

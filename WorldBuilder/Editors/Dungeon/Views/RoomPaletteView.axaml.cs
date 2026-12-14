@@ -69,7 +69,7 @@ namespace WorldBuilder.Editors.Dungeon.Views {
             }
         }
 
-        private void FavoriteStar_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e) {
+        private async void FavoriteStar_Click(object? sender, Avalonia.Interactivity.RoutedEventArgs e) {
             PrefabListEntry? entry = null;
             if (sender is Control ctrl) {
                 var dc = ctrl.DataContext;
@@ -84,9 +84,13 @@ namespace WorldBuilder.Editors.Dungeon.Views {
             }
 
             if (entry != null && DataContext is RoomPaletteViewModel vm) {
-                vm.TogglePrefabFavorite(entry);
                 _pressEntry = null;
                 e.Handled = true;
+                if (entry.IsFavorite && entry.Prefab.Signature.StartsWith("custom_", StringComparison.Ordinal) &&
+                    !await new DungeonDialogService().ShowConfirmDiscard("Delete saved piece?",
+                        $"Removing \"{entry.DisplayName}\" also deletes its custom layout. Existing dungeons stay unchanged.",
+                        "Delete piece")) return;
+                vm.TogglePrefabFavorite(entry);
             }
         }
     }
