@@ -7,7 +7,7 @@ permissions:
 
 jobs:
   build-and-release:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     
     steps:
     - name: Checkout
@@ -15,11 +15,15 @@ jobs:
       with:
         fetch-depth: 0  # Required for GitVersion and changelog
 
+    - name: Set up .NET 8
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: '8.0.x'
+
     - name: Install Dependencies
       run: |
-        sudo sed -i 's/yes/no/g' /etc/initramfs-tools/update-initramfs.conf # Disable initramfs update
-        sudo rm -f /var/lib/man-db/auto-update # Disable man-db update
-        sudo apt update && sudo apt install -y nsis nsis-pluginapi
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends nsis
     
     - name: Install GitVersion
       uses: gittools/actions/gitversion/setup@v0.10.2
