@@ -74,6 +74,10 @@ namespace WorldBuilder.Editors.Landscape {
                 record = overlay;
                 return true;
             }
+            if (_portalDoc != null && _portalDoc.TryGetEntry<T>(id, out var published) && published != null) {
+                record = published;
+                return true;
+            }
             if (_dats.TryGet<T>(id, out var fromDat) && fromDat != null) {
                 record = fromDat;
                 return true;
@@ -93,7 +97,7 @@ namespace WorldBuilder.Editors.Landscape {
                 GameScene.GetEmbeddedResource("Acme.Render.GL.Shaders.StaticObject.frag", assembly));
         }
 
-        /// <summary>Optional project overlay (GfxObj / Setup stored in <see cref="PortalDatDocument"/> but not yet in portal.dat).</summary>
+        /// <summary>Optional project overlay for models and their textures before DAT export.</summary>
         public void SetPortalDatDocument(PortalDatDocument? portalDoc) => _portalDoc = portalDoc;
 
         private bool TryGetSetup(uint id, out Setup? setup) {
@@ -103,7 +107,7 @@ namespace WorldBuilder.Editors.Landscape {
             }
 
             try {
-                if (_dats.TryGet<Setup>(id, out setup) && setup != null)
+                if (TryGetRecord<Setup>(id, out setup) && setup != null)
                     return true;
             }
             catch {
@@ -112,10 +116,6 @@ namespace WorldBuilder.Editors.Landscape {
                 return false;
             }
 
-            if (_portalDoc != null && _portalDoc.TryGetEntry<Setup>(id, out var p) && p != null) {
-                setup = p;
-                return true;
-            }
             setup = null;
             return false;
         }
@@ -127,7 +127,7 @@ namespace WorldBuilder.Editors.Landscape {
             }
 
             try {
-                if (_dats.TryGet<GfxObj>(id, out gfx) && gfx != null)
+                if (TryGetRecord<GfxObj>(id, out gfx) && gfx != null)
                     return true;
             }
             catch {
@@ -136,10 +136,6 @@ namespace WorldBuilder.Editors.Landscape {
                 return false;
             }
 
-            if (_portalDoc != null && _portalDoc.TryGetEntry<GfxObj>(id, out var p) && p != null) {
-                gfx = p;
-                return true;
-            }
             gfx = null;
             return false;
         }
@@ -847,7 +843,7 @@ namespace WorldBuilder.Editors.Landscape {
                         TextureHelpers.FillIndex16(renderSurface.SourceData, CreaturePalette, textureData.AsSpan(), w, h, isClipMap);
                     }
                     else {
-                        if (!_dats.TryGet<Palette>(paletteId, out var paletteData))
+                        if (!TryGetRecord<Palette>(paletteId, out var paletteData))
                             throw new Exception($"Unable to load Palette: 0x{paletteId:X8}");
                         if (LegacyDatReader.IsSyntheticRenderSurfaceId(renderSurface.Id)) {
                             // The DM client samples legacy INDEX8 palettes as opaque

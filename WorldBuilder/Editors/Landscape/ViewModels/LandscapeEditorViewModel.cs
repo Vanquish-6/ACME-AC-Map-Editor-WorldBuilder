@@ -815,7 +815,9 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
 
         [RelayCommand]
         private async Task GenerateWorld() {
-            if (TerrainSystem == null || _dats == null || IsReadOnlyProject) return;
+            // Generation stages terrain, buildings and statics as project documents.
+            // Both export paths support them without opening base DATs for writing.
+            if (TerrainSystem == null || _dats == null || _project?.CanExportDats != true) return;
 
             byte[]? minimapData = null;
             try {
@@ -829,54 +831,69 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
             }
             catch { minimapData = null; }
 
-            var p = await WorldGen.WorldGeneratorDialogService.ShowDialog(minimapData);
-            if (p == null) return;
-
             var region = TerrainSystem.Region;
-            var progressText = new Avalonia.Controls.TextBlock {
-                Text = "Starting generation...",
-                FontSize = 13, TextWrapping = Avalonia.Media.TextWrapping.Wrap, MaxWidth = 400
-            };
-            var progressDialog = new Avalonia.Controls.StackPanel {
-                Margin = new Avalonia.Thickness(24),
-                Spacing = 10,
-                Children = {
-                    new Avalonia.Controls.TextBlock {
-                        Text = "Generating World...",
-                        FontSize = 16,
-                        FontWeight = Avalonia.Media.FontWeight.Bold
-                    },
-                    progressText,
-                    new Avalonia.Controls.ProgressBar { IsIndeterminate = true, Width = 300 }
-                }
-            };
-
-            var dialogTask = DialogHost.Show(progressDialog, "MainDialogHost");
-
             var dats = _dats;
-            WorldGen.WorldGeneratorResult? result = null;
-            try {
-                result = await Task.Run(() => {
-                    return WorldGen.WorldGenerator.Generate(p, dats, region, msg => {
-                        Avalonia.Threading.Dispatcher.UIThread.Post(() => progressText.Text = msg);
-                    });
-                });
-            }
-            catch (Exception ex) {
-                Console.WriteLine($"[WorldGen] Error: {ex.Message}");
+
+            async Task<WorldGen.WorldGeneratorResult> Preview(WorldGen.WorldGeneratorParams p) {
+                var progressText = new Avalonia.Controls.TextBlock {
+                    Text = "Starting generation...",
+                    FontSize = 13, TextWrapping = Avalonia.Media.TextWrapping.Wrap, MaxWidth = 400
+                };
+                var progressDialog = new Avalonia.Controls.StackPanel {
+                    Margin = new Avalonia.Thickness(24),
+                    Spacing = 10,
+                    Children = {
+                        new Avalonia.Controls.TextBlock {
+                            Text = "Generating World...",
+                            FontSize = 16,
+                            FontWeight = Avalonia.Media.FontWeight.Bold
+                        },
+                        progressText,
+                        new Avalonia.Controls.ProgressBar { IsIndeterminate = true, Width = 300 }
+                    }
+                };
+
+                var dialogTask = DialogHost.Show(progressDialog, "MainDialogHost");
+
+                try {
+                    var plan = await Task.Run(() => {
+                        return WorldGen.WorldGenerator.Generate(p, dats, region, msg => {
+                            Avalonia.Threading.Dispatcher.UIThread.Post(() => progressText.Text = msg);
+                        });
+                    }) ?? throw new InvalidOperationException("World generation returned no terrain.");
+                    plan.PrepareForApply(p, TerrainSystem.TerrainDoc.GetLandblockInternal);
+                    return plan;
+                }
+                finally {
+                    DialogHost.Close("MainDialogHost");
+                    await dialogTask;
+                }
             }
 
-            DialogHost.Close("MainDialogHost");
-            await dialogTask;
-
+            var result = await WorldGen.WorldGeneratorDialogService.ShowDialog(region, Preview, minimapData, _project.ProjectDirectory);
             if (result == null) return;
 
-            TerrainSystem.DocumentManager.SkipDatStatics = true;
-
-            // Clear all landblock statics (active + inactive in DB) and delete all dungeon documents.
-            await TerrainSystem.DocumentManager.ResetWorldDocumentsAsync();
+            // Resolve every target before editing anything. Never reset unrelated landblocks,
+            // dungeon documents or the project's DAT-loading mode for a generated region.
+            var targets = new Dictionary<ushort, LandblockDocument>();
+            foreach (var lbKey in result.SettlementBlocks) {
+                var doc = await TerrainSystem.DocumentManager.GetOrCreateDocumentAsync<LandblockDocument>($"landblock_{lbKey:X4}");
+                if (doc == null) {
+                    await DialogHost.Show(new StackPanel {
+                        Margin = new Avalonia.Thickness(20), Spacing = 12,
+                        Children = {
+                            new TextBlock { Text = $"Could not load landblock {lbKey:X4}. No changes applied." },
+                            new Button { Content = "Close", Command = new RelayCommand(() => DialogHost.Close("MainDialogHost")) }
+                        }
+                    }, "MainDialogHost");
+                    return;
+                }
+                targets.Add(lbKey, doc);
+            }
 
             TerrainSystem.TerrainDoc.ApplyBulkImport(result.TerrainChanges);
+            if (result.ReplaceTownObjects)
+                foreach (var doc in targets.Values) doc.ClearAllStatics();
 
             // Store buildings as StaticObjects in LandblockDocuments (dirty document pattern).
             // LandblockDocument.SaveToDatsInternal handles blueprint instantiation, EnvCell
@@ -884,8 +901,7 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
             int buildingCount = 0;
 
             foreach (var (lbKey, plannedBuildings) in result.BuildingPlacements) {
-                var docId = $"landblock_{lbKey:X4}";
-                var lbDoc = await TerrainSystem.DocumentManager.GetOrCreateDocumentAsync<LandblockDocument>(docId);
+                var lbDoc = targets[lbKey];
 
                 foreach (var planned in plannedBuildings) {
                     lbDoc.AddStaticObject(new StaticObject {
@@ -903,8 +919,7 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
 
             // Add decorations as regular static objects
             foreach (var (lbKey, decorObjects) in result.DecorationPlacements) {
-                var docId = $"landblock_{lbKey:X4}";
-                var doc = await TerrainSystem.DocumentManager.GetOrCreateDocumentAsync<LandblockDocument>(docId);
+                var doc = targets[lbKey];
                 foreach (var obj in decorObjects) {
                     doc.AddStaticObject(obj);
                 }
@@ -912,12 +927,6 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
 
             TerrainSystem.Scene.InvalidateStaticObjectsCache();
             TerrainSystem.Scene.ClearAllCaches();
-
-            // Re-enable DAT static loading now that all generated documents are in place.
-            // Landblocks that received world gen content have projections saved, so they
-            // load from those projections and ignore this flag. Unvisited landblocks can
-            // again load their DAT statics normally.
-            TerrainSystem.DocumentManager.SkipDatStatics = false;
 
             // Queue all new building + decoration models for warmup so they render
             var warmupIds = new HashSet<(uint id, bool isSetup)>();
@@ -954,14 +963,14 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
                 Spacing = 12,
                 Children = {
                     new TextBlock {
-                        Text = "World Generation Complete",
+                        Text = $"World Generation Complete   \u00b7   Seed {result.Seed}",
                         FontSize = 16, FontWeight = FontWeight.Bold
                     },
                     new TextBlock {
-                        Text = $"{result.TotalVerticesModified:N0} terrain vertices  ·  " +
-                               $"{result.Towns.Count} settlements  ·  " +
-                               $"{result.TotalBuildingsPlaced} buildings (with interiors)  ·  " +
-                               $"{result.TotalDecorationsPlaced} decorations  ·  " +
+                        Text = $"{result.TotalVerticesModified:N0} terrain vertices  \u00b7  " +
+                               $"{result.Towns.Count} settlements  \u00b7  " +
+                               $"{result.TotalBuildingsPlaced} buildings (with interiors)  \u00b7  " +
+                               $"{result.TotalDecorationsPlaced} decorations  \u00b7  " +
                                $"{result.TotalRoadVertices} road vertices",
                         FontSize = 12, Foreground = Brushes.Gray
                     },

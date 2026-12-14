@@ -22,6 +22,7 @@ namespace WorldBuilder.Editors.Landscape {
         private readonly Region _region;
         private readonly LandSurf _landSurface;
         private readonly Dictionary<uint, int> _textureAtlasIndexLookup;
+        private readonly Dictionary<uint, byte[]> _terrainOverrides = new();
         private readonly Dictionary<uint, int> _alphaAtlasIndexLookup;
         private readonly float[] _terrainAtlasTilingByLayer = new float[MaxTerrainAtlasLayers];
         private readonly byte[] _textureBuffer;
@@ -241,11 +242,11 @@ namespace WorldBuilder.Editors.Landscape {
                 Array.Fill(_terrainAtlasTilingByLayer, 1f);
             }
 
-            foreach (var tmDesc in _landSurface.TexMerge.TerrainDesc) {
-                if (populateLookup && _textureAtlasIndexLookup.ContainsKey(tmDesc.TerrainTex.TextureId)) {
-                    continue;
-                }
-                LoadTerrainTextureBytes(tmDesc.TerrainTex.TextureId, bytes);
+            foreach (var tmDesc in _landSurface.TexMerge.TerrainDesc.DistinctBy(t => t.TerrainTex.TextureId)) {
+                if (_terrainOverrides.TryGetValue(tmDesc.TerrainTex.TextureId, out var replacement))
+                    replacement.AsSpan().CopyTo(bytes);
+                else
+                    LoadTerrainTextureBytes(tmDesc.TerrainTex.TextureId, bytes);
                 var layerIndex = terrainAtlas.AddLayer(bytes);
                 SetTerrainLayerTiling(layerIndex, tmDesc.TerrainTex.TextureId, tmDesc.TerrainTex.TexTiling);
 
@@ -350,13 +351,27 @@ namespace WorldBuilder.Editors.Landscape {
         /// </summary>
         public bool ReplaceTerrainTexture(TerrainTextureType type, byte[] rgbaData) {
             var desc = TerrainDescriptors.FirstOrDefault(d => d.TerrainType == type);
-            if (desc == null) return false;
-
-            if (!_textureAtlasIndexLookup.TryGetValue(desc.TerrainTex.TextureId, out var layerIndex))
-                return false;
-
-            _pendingTextureUpdates.Enqueue((layerIndex, rgbaData));
+            if (desc == null || rgbaData.Length != TerrainAtlasDimension * TerrainAtlasDimension * 4) return false;
+            uint id = desc.TerrainTex.TextureId;
+            lock (_lock) {
+                _terrainOverrides[id] = rgbaData;
+                if (_textureAtlasIndexLookup.TryGetValue(id, out var layerIndex))
+                    _pendingTextureUpdates.Enqueue((layerIndex, rgbaData));
+            }
             return true;
+        }
+
+        public void RestoreTerrainTexture(TerrainTextureType type) {
+            var desc = TerrainDescriptors.FirstOrDefault(d => d.TerrainType == type);
+            if (desc == null) return;
+            uint id = desc.TerrainTex.TextureId;
+            lock (_lock) {
+                if (!_terrainOverrides.Remove(id) || !_textureAtlasIndexLookup.TryGetValue(id, out var layerIndex))
+                    return;
+                var pixels = new byte[TerrainAtlasDimension * TerrainAtlasDimension * 4];
+                LoadTerrainTextureBytes(id, pixels);
+                _pendingTextureUpdates.Enqueue((layerIndex, pixels));
+            }
         }
 
         /// <summary>
@@ -470,11 +485,12 @@ namespace WorldBuilder.Editors.Landscape {
                 throw new Exception("RGB terrain texture source data is incomplete");
             }
 
+            bool legacy = _dats.Mode == DatProjectMode.LegacyPreTod;
             var rgba = new byte[pixelCount * 4];
             for (int i = 0; i < pixelCount; i++) {
-                rgba[i * 4 + 0] = texture.SourceData[i * 3 + 0];
+                rgba[i * 4 + 0] = texture.SourceData[i * 3 + (legacy ? 0 : 2)];
                 rgba[i * 4 + 1] = texture.SourceData[i * 3 + 1];
-                rgba[i * 4 + 2] = texture.SourceData[i * 3 + 2];
+                rgba[i * 4 + 2] = texture.SourceData[i * 3 + (legacy ? 2 : 0)];
                 rgba[i * 4 + 3] = 255;
             }
 

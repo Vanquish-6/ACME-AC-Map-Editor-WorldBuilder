@@ -16,6 +16,7 @@
             Margin="10,10,10,4"
             Classes="muted"
             Text="Click a texture, then paint with the Terrain brush." />
+        <TextBlock DockPanel.Dock="Top" Margin="10,0,10,6" TextWrapping="Wrap" Text="{Binding TextureStatus}" />
 
         <ScrollViewer>
             <ItemsControl ItemsSource="{Binding Textures}" Margin="6,4,6,16">

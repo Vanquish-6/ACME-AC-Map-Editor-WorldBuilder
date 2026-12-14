@@ -30,37 +30,31 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             candidates.Sort((a, b) => b.score.CompareTo(a.score));
 
             var placed = new List<TownSite>();
-            float minDistSq = p.TownSpacing * p.TownSpacing;
+            float spacing = p.TownSpacing > 0 ? p.TownSpacing :
+                Math.Clamp(MathF.Sqrt((float)lbCountX * lbCountY / Math.Max(1, p.TownCount)) * 0.48f, 3f, 30f);
             var usedNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var (lbX, lbY, score, flatness) in candidates) {
                 if (placed.Count >= p.TownCount) break;
 
+                int size = p.TownSize >= 0 ? p.TownSize :
+                    flatness > 0.85f && score > 0.7f ? 3 : flatness > 0.7f ? 2 : flatness > 0.45f ? 1 : 0;
+                float radius = size switch { 3 => 4f, 2 => 3f, 1 => 2f, _ => 1.5f };
+                int globalLbX = p.StartX + lbX;
+                int globalLbY = p.StartY + lbY;
                 bool tooClose = false;
                 foreach (var existing in placed) {
-                    float dx = lbX - existing.CenterLbX;
-                    float dy = lbY - existing.CenterLbY;
-                    if (dx * dx + dy * dy < minDistSq) {
+                    // Both coordinates must be in world space, including for dragged selections.
+                    float dx = globalLbX - existing.CenterLbX;
+                    float dy = globalLbY - existing.CenterLbY;
+                    float minDist = Math.Max(spacing, 0.7f * (radius + existing.Radius) + 0.5f);
+                    if (dx * dx + dy * dy < minDist * minDist) {
                         tooClose = true;
                         break;
                     }
                 }
                 if (tooClose) continue;
 
-                int size;
-                float radius;
-                if (flatness > 0.85f && score > 0.7f) {
-                    size = 3; radius = 4f;
-                } else if (flatness > 0.7f) {
-                    size = 2; radius = 3f;
-                } else if (flatness > 0.45f) {
-                    size = 1; radius = 2f;
-                } else {
-                    size = 0; radius = 1.5f;
-                }
-
-                int globalLbX = p.StartX + lbX;
-                int globalLbY = p.StartY + lbY;
                 float worldX = (globalLbX + 0.5f) * 192f;
                 float worldY = (globalLbY + 0.5f) * 192f;
 
@@ -94,7 +88,9 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                 }
                 if (used.Add(name)) return name;
             }
-            return "Settlement " + (used.Count + 1);
+            var fallback = "Settlement " + (used.Count + 1);
+            used.Add(fallback);
+            return fallback;
         }
 
         private static List<(int lbX, int lbY, float score, float flatness)> ScoreCandidates(
@@ -102,10 +98,11 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             WorldGeneratorParams p, int lbCountX, int lbCountY) {
 
             var results = new List<(int, int, float, float)>();
-            int margin = 2;
+            int margin = 1;
 
             for (int lbX = margin; lbX < lbCountX - margin; lbX++) {
                 for (int lbY = margin; lbY < lbCountY - margin; lbY++) {
+                    if (elevation[lbX * 8 + 4, lbY * 8 + 4] <= seaLevelNorm + 0.025f) continue;
                     float score = ScoreLandblock(elevation, terrainTypes, seaLevelNorm, lbX, lbY, out float flatness);
                     if (score > 0.1f) {
                         results.Add((lbX, lbY, score, flatness));

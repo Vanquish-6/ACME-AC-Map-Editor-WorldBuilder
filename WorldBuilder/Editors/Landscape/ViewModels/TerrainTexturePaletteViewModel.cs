@@ -48,6 +48,9 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
         [ObservableProperty]
         private TerrainTextureItem? _selectedTexture;
 
+        [ObservableProperty]
+        private string _textureStatus = "Right-click to replace or restore a terrain texture.";
+
         /// <summary>
         /// Fires when the user selects a different texture in the palette.
         /// </summary>
@@ -110,12 +113,15 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
             var topLevel = GetTopLevel();
             if (topLevel == null || _textureImport == null) return;
 
+            IReadOnlyList<TerrainTextureType> linked;
+            try { linked = _textureImport.TerrainAliases(item.TextureType); }
+            catch (Exception ex) { TextureStatus = ex.Message; return; }
             var files = await topLevel.StorageProvider.OpenFilePickerAsync(new FilePickerOpenOptions {
-                Title = $"Replace texture: {item.DisplayName}",
+                Title = $"Replace texture for {string.Join(", ", linked)}",
                 AllowMultiple = false,
                 FileTypeFilter = new[] {
                     new Avalonia.Platform.Storage.FilePickerFileType("Image Files") {
-                        Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp" }
+                        Patterns = new[] { "*.png", "*.jpg", "*.jpeg", "*.bmp", "*.tga", "*.webp" }
                     }
                 }
             });
@@ -128,18 +134,18 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
                 var entry = _textureImport.ImportTerrainReplacement(localPath, item.DisplayName, item.TextureType);
 
                 var rgbaData = _textureImport.LoadTextureRgba(entry, 512, 512);
-                if (rgbaData != null) {
-                    _surfaceManager.ReplaceTerrainTexture(item.TextureType, rgbaData);
-                }
-
                 var newThumb = _textureImport.GenerateThumbnail(entry, 64);
-                item.Thumbnail = newThumb;
-                item.IsCustom = true;
+                foreach (var row in Textures.Where(t => linked.Contains(t.TextureType))) {
+                    if (rgbaData != null) _surfaceManager.ReplaceTerrainTexture(row.TextureType, rgbaData);
+                    row.Thumbnail = newThumb;
+                    row.IsCustom = true;
+                }
+                TextureStatus = $"Replaced {string.Join(", ", linked)}. Export size {entry.Width}×{entry.Height}.";
 
                 TerrainTextureReplaced?.Invoke(this, EventArgs.Empty);
             }
             catch (Exception ex) {
-                Console.WriteLine($"[TerrainPalette] Failed to replace texture: {ex.Message}");
+                TextureStatus = $"Texture import failed. {ex.Message}";
             }
         }
 
@@ -150,14 +156,19 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
             var existing = _textureImport.Store.GetTerrainReplacement((int)item.TextureType);
             if (existing == null) return;
 
-            _textureImport.Store.Remove(existing.Id);
-
-            var thumbnails = _surfaceManager.GetTerrainThumbnails(64);
-            thumbnails.TryGetValue(item.TextureType, out var originalThumb);
-            item.Thumbnail = originalThumb;
-            item.IsCustom = false;
-
-            // TODO: reload original texture into atlas (requires re-reading from DAT)
+            try {
+                var linked = _textureImport.TerrainAliases(item.TextureType);
+                _textureImport.Store.Remove(existing.Id);
+                var thumbnails = _surfaceManager.GetTerrainThumbnails(64);
+                foreach (var row in Textures.Where(t => linked.Contains(t.TextureType))) {
+                    _surfaceManager.RestoreTerrainTexture(row.TextureType);
+                    row.Thumbnail = thumbnails.GetValueOrDefault(row.TextureType);
+                    row.IsCustom = false;
+                }
+                TextureStatus = $"Restored {string.Join(", ", linked)}.";
+                TerrainTextureReplaced?.Invoke(this, EventArgs.Empty);
+            }
+            catch (Exception ex) { TextureStatus = $"Could not restore texture. {ex.Message}"; }
         }
 
         /// <summary>
@@ -174,6 +185,8 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
                 var rgbaData = _textureImport.LoadTextureRgba(entry, 512, 512);
                 if (rgbaData != null) {
                     _surfaceManager.ReplaceTerrainTexture(type, rgbaData);
+                    foreach (int shared in entry.LinkedTerrainTypes)
+                        if (shared != (int)type) _surfaceManager.ReplaceTerrainTexture((TerrainTextureType)shared, rgbaData);
                 }
             }
         }

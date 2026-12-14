@@ -12,7 +12,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
 
         private enum BuildingRole { TownHall, Tavern, Shop, House, Workshop, Temple, Barracks, Warehouse, Farm }
 
-        private record struct PlotInfo(float X, float Y, float Yaw, BuildingRole Role, float MinSpacing);
+        private record struct PlotInfo(float X, float Y, float Yaw, BuildingRole Role);
 
         private static readonly Dictionary<BuildingRole, (int min, int max)> CityLayout = new() {
             { BuildingRole.TownHall,  (1, 1) },
@@ -51,8 +51,6 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             { BuildingRole.Shop,      (0, 1) },
         };
 
-        private const int FlattenRadius = 3;
-
         public record struct PlaceResult(
             Dictionary<ushort, List<PlannedBuilding>> Buildings,
             Dictionary<ushort, List<StaticObject>> Decorations,
@@ -62,19 +60,20 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
 
         public static PlaceResult Place(
             List<TownSite> towns, float[,] elevation, float[] landHeightTable,
-            float seaLevelNorm, WorldGeneratorParams p, IDatReaderWriter dats, Random rng) {
+            float seaLevelNorm, WorldGeneratorParams p, IDatReaderWriter dats, Random rng,
+            HashSet<(ushort, byte)>? roads = null) {
 
             var townBuildingIds = new List<uint>(BuildingAnalyzer.GetTownBuildings(dats, p.RetailTownBuildingsOnly));
-            if (townBuildingIds.Count == 0) {
-                Console.WriteLine("[BuildingPlacer] No suitable complete buildings found -- skipping building placement (decorations only)");
-            }
-
-            var decorationIds = TownDecorationCatalog.GetDecorations(dats);
-
+            townBuildingIds.Sort();
             var buildings = new Dictionary<ushort, List<PlannedBuilding>>();
             var decorations = new Dictionary<ushort, List<StaticObject>>();
-            int totalBuildings = 0, totalDecorations = 0;
+            if (townBuildingIds.Count == 0)
+                return new PlaceResult(buildings, decorations, 0, 0);
 
+            var decorationIds = TownDecorationCatalog.GetDecorations(dats);
+            int totalBuildings = 0, totalDecorations = 0;
+            var occupied = new List<(float x, float y)>();
+            var plans = new List<(TownSite town, List<PlotInfo> plots)>();
             foreach (var town in towns) {
                 var layout = town.Size switch {
                     3 => CityLayout,
@@ -83,28 +82,30 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                     _ => HamletLayout
                 };
 
-                var plots = GeneratePlots(town, layout, rng, elevation, seaLevelNorm, p);
-                int placedCount = 0;
+                var plots = GeneratePlots(town, layout, rng, elevation, seaLevelNorm, p, roads, occupied);
+                plans.Add((town, plots));
+            }
 
+            // Level all pads before sampling decoration heights. Pads never share vertices.
+            foreach (var (town, plots) in plans) {
                 foreach (var plot in plots) {
-                    if (townBuildingIds.Count > 0) {
-                        float px = plot.X, py = plot.Y;
-                        if (!SnapToOutdoorCellCenter(ref px, ref py))
-                            continue;
+                    float bz = FlattenTerrainAtPlot(plot.X, plot.Y, elevation, landHeightTable, p);
+                    uint modelId = townBuildingIds[rng.Next(townBuildingIds.Count)];
+                    var blueprint = BuildingBlueprintCache.GetBlueprint(modelId, dats);
+                    var orientation = blueprint != null
+                        ? blueprint.DonorOrientation
+                        : Quaternion.CreateFromAxisAngle(Vector3.UnitZ, plot.Yaw);
+                    AddBuilding(buildings, plot.X, plot.Y, bz, modelId, orientation, town.Name);
+                    totalBuildings++;
+                }
+                town.BuildingCount = plots.Count;
+            }
 
-                        float bz = FlattenTerrainAtPlot(px, py, elevation, landHeightTable, p);
-
-                        uint modelId = townBuildingIds[rng.Next(townBuildingIds.Count)];
-                        var blueprint = BuildingBlueprintCache.GetBlueprint(modelId, dats);
-                        var orientation = blueprint != null
-                            ? blueprint.DonorOrientation
-                            : Quaternion.CreateFromAxisAngle(Vector3.UnitZ, plot.Yaw);
-
-                        AddBuilding(buildings, px, py, bz, modelId, orientation, town.Name);
-                        totalBuildings++;
-                        placedCount++;
-                    }
-
+            foreach (var (town, plots) in plans) {
+                var center = town.WorldCenter;
+                center.Z = SampleTerrainHeight(center.X, center.Y, elevation, landHeightTable, p);
+                town.WorldCenter = center;
+                foreach (var plot in plots) {
                     if (decorationIds.Count > 0) {
                         int decorCount = plot.Role switch {
                             BuildingRole.TownHall => rng.Next(3, 6),
@@ -117,18 +118,18 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                         };
 
                         for (int d = 0; d < decorCount; d++) {
-                            float decorDist = 4f + (float)(rng.NextDouble() * 8f);
+                            float decorDist = 18f + (float)(rng.NextDouble() * 10f);
                             float decorAngle = (float)(rng.NextDouble() * Math.PI * 2.0);
                             float dx = plot.X + MathF.Cos(decorAngle) * decorDist;
                             float dy = plot.Y + MathF.Sin(decorAngle) * decorDist;
+                            if (!CanPlace(dx, dy, elevation, seaLevelNorm, p, roads, 0)) continue;
                             float dz = SampleTerrainHeight(dx, dy, elevation, landHeightTable, p);
 
                             uint decorId = decorationIds[rng.Next(decorationIds.Count)];
                             float decorYaw = (float)(rng.NextDouble() * Math.PI * 2.0);
                             var decorOri = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, decorYaw);
 
-                            float scale = 0.8f + (float)(rng.NextDouble() * 0.4);
-                            AddDecoration(decorations, dx, dy, dz, decorId, decorOri, new Vector3(scale, scale, scale));
+                            AddDecoration(decorations, dx, dy, dz, decorId, decorOri, Vector3.One);
                             totalDecorations++;
                         }
                     }
@@ -152,19 +153,18 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                         float angle = (float)(rng.NextDouble() * Math.PI * 2.0);
                         float dx = cx + MathF.Cos(angle) * dist;
                         float dy = cy + MathF.Sin(angle) * dist;
+                        if (!CanPlace(dx, dy, elevation, seaLevelNorm, p, roads, 0)) continue;
+                        if (plots.Exists(plot => MathF.Abs(plot.X - dx) < 18f && MathF.Abs(plot.Y - dy) < 18f)) continue;
                         float dz = SampleTerrainHeight(dx, dy, elevation, landHeightTable, p);
 
                         uint decorId = decorationIds[rng.Next(decorationIds.Count)];
                         float decorYaw = (float)(rng.NextDouble() * Math.PI * 2.0);
                         var decorOri = Quaternion.CreateFromAxisAngle(Vector3.UnitZ, decorYaw);
 
-                        float scale = 0.7f + (float)(rng.NextDouble() * 0.6);
-                        AddDecoration(decorations, dx, dy, dz, decorId, decorOri, new Vector3(scale, scale, scale));
+                        AddDecoration(decorations, dx, dy, dz, decorId, decorOri, Vector3.One);
                         totalDecorations++;
                     }
                 }
-
-                town.BuildingCount = placedCount;
             }
 
             return new PlaceResult(buildings, decorations, totalBuildings, totalDecorations);
@@ -243,48 +243,33 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             }
         }
 
-        /// <summary>
-        /// Flattens terrain vertices in a radius around a building plot, then returns
-        /// the resulting Z height. Modifies the elevation array in-place so terrain
-        /// packing reflects the flattened ground.
-        /// </summary>
+        private static bool CanPlace(float x, float y, float[,] elevation, float seaLevel,
+            WorldGeneratorParams p, HashSet<(ushort, byte)>? roads, int pad) {
+            int vx = (int)MathF.Floor(x / 24f) - p.StartX * 8;
+            int vy = (int)MathF.Floor(y / 24f) - p.StartY * 8;
+            // Leave outer vertices unchanged so adjacent existing landblocks still match.
+            if (vx - pad <= 0 || vy - pad <= 0 || vx + pad + 1 >= p.Width * 8 || vy + pad + 1 >= p.Height * 8)
+                return false;
+            for (int i = vx - pad; i <= vx + pad + 1; i++) {
+                for (int j = vy - pad; j <= vy + pad + 1; j++) {
+                    if (elevation[i, j] <= seaLevel) return false;
+                    if (roads == null || i < vx || i > vx + 1 || j < vy || j > vy + 1) continue;
+                    ushort key = (ushort)(((i / 8 + p.StartX) << 8) | (j / 8 + p.StartY));
+                    if (roads.Contains((key, (byte)((i % 8) * 9 + j % 8)))) return false;
+                }
+            }
+            return true;
+        }
+
         private static float FlattenTerrainAtPlot(float worldX, float worldY,
             float[,] elevation, float[] landHeightTable, WorldGeneratorParams p) {
-
-            int w = elevation.GetLength(0);
-            int h = elevation.GetLength(1);
-            int cvx = (int)Math.Floor(worldX / 24f) - p.StartX * 8;
-            int cvy = (int)Math.Floor(worldY / 24f) - p.StartY * 8;
-
-            // Find max elevation in the footprint -- flatten UP so building sits on ground
-            float maxElev = 0f;
-            for (int dx = -FlattenRadius; dx <= FlattenRadius; dx++) {
-                for (int dy = -FlattenRadius; dy <= FlattenRadius; dy++) {
-                    int vx = cvx + dx, vy = cvy + dy;
-                    if (vx >= 0 && vx < w && vy >= 0 && vy < h) {
-                        if (elevation[vx, vy] > maxElev)
-                            maxElev = elevation[vx, vy];
-                    }
-                }
-            }
-
-            // Flatten inner footprint and blend a transition ring for natural terrain merge
-            int transitionRadius = FlattenRadius + 2;
-            for (int dx = -transitionRadius; dx <= transitionRadius; dx++) {
-                for (int dy = -transitionRadius; dy <= transitionRadius; dy++) {
-                    int vx = cvx + dx, vy = cvy + dy;
-                    if (vx < 0 || vx >= w || vy < 0 || vy >= h) continue;
-                    float dist = MathF.Sqrt(dx * dx + dy * dy);
-                    if (dist <= FlattenRadius) {
-                        elevation[vx, vy] = maxElev;
-                    } else if (dist <= transitionRadius) {
-                        float t = (dist - FlattenRadius) / (transitionRadius - FlattenRadius);
-                        t *= t;
-                        elevation[vx, vy] = maxElev + t * (elevation[vx, vy] - maxElev);
-                    }
-                }
-            }
-
+            int x = (int)(worldX / 24f) - p.StartX * 8;
+            int y = (int)(worldY / 24f) - p.StartY * 8;
+            float level = (elevation[x, y] + elevation[x + 1, y] +
+                           elevation[x, y + 1] + elevation[x + 1, y + 1]) * .25f;
+            for (int i = x - 1; i <= x + 2; i++)
+                for (int j = y - 1; j <= y + 2; j++)
+                    elevation[i, j] = level;
             return SampleTerrainHeight(worldX, worldY, elevation, landHeightTable, p);
         }
 
@@ -330,20 +315,20 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         }
 
         private static List<PlotInfo> GeneratePlots(TownSite town, Dictionary<BuildingRole, (int min, int max)> layout, Random rng,
-            float[,] elevation, float seaLevelNorm, WorldGeneratorParams p) {
+            float[,] elevation, float seaLevelNorm, WorldGeneratorParams p,
+            HashSet<(ushort, byte)>? roads, List<(float x, float y)> occupied) {
             float cx = town.WorldCenter.X;
             float cy = town.WorldCenter.Y;
             float radiusWorld = town.Radius * 192f;
             var plots = new List<PlotInfo>();
-            var occupied = new List<(float x, float y, float r)>();
 
             foreach (var (role, range) in layout) {
                 int count = rng.Next(range.min, range.max + 1);
                 for (int i = 0; i < count; i++) {
-                    var plot = PlaceSingleBuilding(cx, cy, radiusWorld, role, occupied, rng, elevation, seaLevelNorm, p);
+                    var plot = PlaceSingleBuilding(cx, cy, radiusWorld, role, occupied, rng, elevation, seaLevelNorm, p, roads);
                     if (plot.HasValue) {
                         plots.Add(plot.Value);
-                        occupied.Add((plot.Value.X, plot.Value.Y, plot.Value.MinSpacing));
+                        occupied.Add((plot.Value.X, plot.Value.Y));
                     }
                 }
             }
@@ -353,62 +338,48 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
 
         private static PlotInfo? PlaceSingleBuilding(
             float cx, float cy, float radiusWorld,
-            BuildingRole role, List<(float x, float y, float r)> occupied, Random rng,
-            float[,] elevation, float seaLevelNorm, WorldGeneratorParams p) {
+            BuildingRole role, List<(float x, float y)> occupied, Random rng,
+            float[,] elevation, float seaLevelNorm, WorldGeneratorParams p, HashSet<(ushort, byte)>? roads) {
 
-            float ringMin, ringMax, minSpacing;
+            float ringMin, ringMax;
             switch (role) {
                 case BuildingRole.TownHall:
-                    ringMin = 0f; ringMax = 0.1f; minSpacing = 22f; break;
+                    ringMin = 0f; ringMax = 0.1f; break;
                 case BuildingRole.Tavern:
                 case BuildingRole.Temple:
-                    ringMin = 0.02f; ringMax = 0.2f; minSpacing = 20f; break;
+                    ringMin = 0.02f; ringMax = 0.2f; break;
                 case BuildingRole.Shop:
                 case BuildingRole.Workshop:
-                    ringMin = 0.05f; ringMax = 0.3f; minSpacing = 18f; break;
+                    ringMin = 0.05f; ringMax = 0.3f; break;
                 case BuildingRole.Barracks:
                 case BuildingRole.Warehouse:
-                    ringMin = 0.15f; ringMax = 0.4f; minSpacing = 20f; break;
+                    ringMin = 0.15f; ringMax = 0.4f; break;
                 case BuildingRole.House:
-                    ringMin = 0.1f; ringMax = 0.5f; minSpacing = 16f; break;
+                    ringMin = 0.1f; ringMax = 0.5f; break;
                 case BuildingRole.Farm:
-                    ringMin = 0.4f; ringMax = 0.7f; minSpacing = 22f; break;
+                    ringMin = 0.4f; ringMax = 0.7f; break;
                 default:
-                    ringMin = 0.05f; ringMax = 0.4f; minSpacing = 18f; break;
+                    ringMin = 0.05f; ringMax = 0.4f; break;
             }
 
             for (int attempt = 0; attempt < 60; attempt++) {
                 float t = ringMin + (float)rng.NextDouble() * (ringMax - ringMin);
                 float dist = t * radiusWorld;
-                if (dist < 8f) dist = 8f;
+                if (dist < 40f) dist = 40f;
 
                 float angle = (float)(rng.NextDouble() * Math.PI * 2.0);
                 float px = cx + MathF.Cos(angle) * dist;
                 float py = cy + MathF.Sin(angle) * dist;
 
-                bool collision = false;
-                foreach (var (ox, oy, or) in occupied) {
-                    float dx = px - ox, dy = py - oy;
-                    float reqDist = (minSpacing + or) * 0.65f;
-                    if (dx * dx + dy * dy < reqDist * reqDist) {
-                        collision = true;
-                        break;
-                    }
-                }
-                if (collision) continue;
+                if (!SnapToOutdoorCellCenter(ref px, ref py) ||
+                    !CanPlace(px, py, elevation, seaLevelNorm, p, roads, 1)) continue;
+                if (MathF.Abs(px - cx) < 36f && MathF.Abs(py - cy) < 36f) continue;
 
-                // Reject plots on or near water
-                int vxGlobal = (int)Math.Floor(px / 24f);
-                int vyGlobal = (int)Math.Floor(py / 24f);
-                int vxLocal = vxGlobal - p.StartX * 8;
-                int vyLocal = vyGlobal - p.StartY * 8;
-                if (vxLocal >= 0 && vxLocal < elevation.GetLength(0) &&
-                    vyLocal >= 0 && vyLocal < elevation.GetLength(1) &&
-                    elevation[vxLocal, vyLocal] < seaLevelNorm + 0.02f)
-                    continue;
-
+                // Check snapped coordinates, since distinct candidates can snap to the same cell.
+                // The four-by-four vertex pads need four cells of separation on at least one axis.
+                if (occupied.Exists(o => MathF.Abs(px - o.x) < 96f && MathF.Abs(py - o.y) < 96f)) continue;
                 float yaw = CardinalYaws[rng.Next(4)] + (float)(rng.NextDouble() - 0.5) * 0.25f;
-                return new PlotInfo(px, py, yaw, role, minSpacing);
+                return new PlotInfo(px, py, yaw, role);
             }
 
             return null;

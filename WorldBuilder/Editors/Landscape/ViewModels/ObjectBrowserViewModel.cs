@@ -68,7 +68,10 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
         private const int BatchSize = 100;
         private int _displayLimit = BatchSize;
 
-        /// <summary>GfxObj (0x01xxxxxx) meshes are not placeable objects — only Setups (0x02xxxxxx) belong in this browser.</summary>
+        // Raw graphics are generally parts. Only list a complete building
+        // mesh once the current DAT has supplied a usable interior.
+        private bool IsBuildingMesh(uint id) => IsGfxObjDid(id) && _completeBuildingModelIds.Contains(id);
+
         private static bool IsSetupDid(uint id) => (id & 0xFF000000) == 0x02000000;
         private static bool IsGfxObjDid(uint id) => (id & 0xFF000000) == 0x01000000;
 
@@ -221,6 +224,9 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
                 Console.WriteLine($"[ObjectBrowser] Error scanning building IDs: {ex}");
                 _buildingIdsLoaded = true; // Mark loaded so UI doesn't stay stuck on "Loading..."
             }
+            Dispatcher.UIThread.Post(() => {
+                if (ShowBuildingsOnly || ShowFavoritesOnly) ApplyFilter();
+            });
         }
 
         private void LoadSceneryIds() {
@@ -458,11 +464,10 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
                 var particleHs = new HashSet<uint>(_allParticleEmitterIds);
                 var favSetups = _favoriteIds.Where(IsSetupDid).OrderBy(id => id);
                 var favParticles = _favoriteIds.Where(particleHs.Contains).OrderBy(id => id);
-                var (fs, _, fp) = ApplySearchFilter(favSetups, Enumerable.Empty<uint>(), favParticles, out var sfx);
-                var setupArr = fs.ToArray();
-                var partArr = fp.ToArray();
-                FilteredItems = BuildItems(setupArr, Array.Empty<uint>(), partArr);
-                Status = sfx ?? $"{setupArr.Length + partArr.Length} favorites";
+                var favBuildings = _favoriteIds.Where(IsBuildingMesh).OrderBy(id => id);
+                var (fs, fg, fp) = ApplySearchFilter(favSetups, favBuildings, favParticles, out var sfx);
+                FilteredItems = BuildItems(fs.ToArray(), fg.ToArray(), fp.ToArray());
+                Status = sfx ?? $"{FilteredItems.Count} favorites";
                 HasMore = false;
                 return;
             }
@@ -473,7 +478,7 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
                 return;
             }
 
-            // Buildings: Setup models with interiors only. GfxObj shells are mesh pieces, not placeable buildings.
+            // Use the same complete-building catalog as the generator.
             if (ShowBuildingsOnly) {
                 if (!_buildingIdsLoaded) {
                     Status = "Loading building list...";
@@ -485,23 +490,16 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
                     ? _completeBuildingModelIds
                     : _buildingIds.Where(id => !BuildingAnalyzer.KnownStructuralPieceModelIds.Contains(id));
 
-                IEnumerable<uint> buildingSetups = buildingIdsForFilter
-                    .Where(IsSetupDid).OrderBy(id => id);
-
-                var (filtSetups, _, _) = ApplySearchFilter(buildingSetups, Enumerable.Empty<uint>(), Enumerable.Empty<uint>(), out var suffix);
-                var sr = filtSetups.Take(100).ToArray();
-                FilteredItems = BuildItems(sr, Array.Empty<uint>());
-                int totalListed = buildingIdsForFilter.Count(IsSetupDid);
-                if (suffix == null) {
-                    if (totalListed == 0)
-                        Status = "No Setup buildings in catalog — GfxObj mesh shells are hidden";
-                    else if (_completeBuildingModelIds.Count > 0)
-                        Status = $"{totalListed} buildings — showing {sr.Length}";
-                    else
-                        Status = $"{totalListed} buildings (raw − denylist) — showing {sr.Length}";
-                } else {
-                    Status = suffix;
-                }
+                var (setupsFound, meshesFound, _) = ApplySearchFilter(
+                    buildingIdsForFilter.Where(IsSetupDid), buildingIdsForFilter.Where(IsBuildingMesh),
+                    Enumerable.Empty<uint>(), out var suffix);
+                var matches = setupsFound.Order().Concat(meshesFound.Order()).ToArray();
+                var page = matches.Take(_displayLimit).ToArray();
+                FilteredItems = BuildItems(page.Where(IsSetupDid).ToArray(), page.Where(IsGfxObjDid).ToArray());
+                HasMore = matches.Length > page.Length;
+                Status = matches.Length == 0
+                    ? suffix ?? "No complete buildings found in this catalog."
+                    : $"{matches.Length} buildings · showing {page.Length}";
                 return;
             }
 
@@ -618,8 +616,8 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
         public event EventHandler? PlacementRequested;
 
         public void BeginPlacementFromDrop(uint id, bool isSetup, uint? weenieClassId) {
-            if (!weenieClassId.HasValue && IsGfxObjDid(id)) {
-                Status = "GfxObj meshes can't be placed — pick a Setup or weenie.";
+            if (!weenieClassId.HasValue && IsGfxObjDid(id) && !IsBuildingMesh(id)) {
+                Status = "Choose a complete building, a Setup or a weenie.";
                 return;
             }
             var item = FilteredItems.FirstOrDefault(i => i.Id == id)
@@ -631,8 +629,9 @@ namespace WorldBuilder.Editors.Landscape.ViewModels {
 
         [RelayCommand]
         private void SelectForPlacement(ObjectBrowserItem item) {
-            if (item != null && !item.IsParticleEmitter && !item.WeenieClassId.HasValue && IsGfxObjDid(item.Id)) {
-                Status = "GfxObj meshes can't be placed — pick a Setup or weenie.";
+            if (item == null) return;
+            if (!item.IsParticleEmitter && !item.WeenieClassId.HasValue && IsGfxObjDid(item.Id) && !IsBuildingMesh(item.Id)) {
+                Status = "Choose a complete building, a Setup or a weenie.";
                 return;
             }
 

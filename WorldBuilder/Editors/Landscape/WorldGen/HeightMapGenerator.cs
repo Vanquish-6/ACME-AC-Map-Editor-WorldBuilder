@@ -19,12 +19,13 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         public static float[,] Generate(WorldGeneratorParams p, SimplexNoise noise, int verticesX, int verticesY, Random rng) {
             var landmasses = PlaceLandmasses(p, verticesX, verticesY, rng);
             var map = new float[verticesX, verticesY];
-            int noiseOffset = p.Seed * 1000;
 
             for (int x = 0; x < verticesX; x++) {
                 for (int y = 0; y < verticesY; y++) {
-                    float wx = (p.StartX * 8 + x) * 0.005f + noiseOffset;
-                    float wy = (p.StartY * 8 + y) * 0.005f + noiseOffset;
+                    // The permutation is already seeded. A large seed offset rounded adjacent
+                    // float coordinates to the very same value for typical six-digit seeds.
+                    float wx = (p.StartX * 8 + x) * 0.005f;
+                    float wy = (p.StartY * 8 + y) * 0.005f;
 
                     float landInfluence = ComputeLandInfluence(x, y, landmasses, noise);
 
@@ -57,15 +58,15 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         /// </summary>
         public static float[,] GenerateMoisture(WorldGeneratorParams p, SimplexNoise noise, int verticesX, int verticesY) {
             var map = new float[verticesX, verticesY];
-            int offset = p.Seed * 1000 + 50000;
+            float frequency = 0.012f / p.BiomeScale;
 
             for (int x = 0; x < verticesX; x++) {
                 for (int y = 0; y < verticesY; y++) {
-                    float wx = (p.StartX * 8 + x) * 0.003f + offset;
-                    float wy = (p.StartY * 8 + y) * 0.003f + offset;
+                    float wx = (p.StartX * 8 + x) * frequency + 128f;
+                    float wy = (p.StartY * 8 + y) * frequency + 256f;
 
                     float moisture = noise.FBM(wx, wy, 4, 0.5f, 2f);
-                    moisture = (moisture + 1f) * 0.5f;
+                    moisture = 0.5f + moisture * 0.7f + p.Humidity;
                     map[x, y] = Math.Clamp(moisture, 0f, 1f);
                 }
             }

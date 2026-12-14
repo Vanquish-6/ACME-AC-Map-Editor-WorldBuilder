@@ -1,99 +1,90 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using Acme.Dat;
+using static Acme.Dat.TerrainTextureType;
 
 namespace WorldBuilder.Editors.Landscape.WorldGen {
-    public static class BiomeMapper {
-        private struct BiomeRule {
-            public float MinElev, MaxElev;
-            public float MinMoist, MaxMoist;
-            public TerrainTextureType Type;
-            public byte Scenery;
-        }
+    public readonly record struct BiomeBand(TerrainTextureType Dry, TerrainTextureType Normal, TerrainTextureType Wet) {
+        public TerrainTextureType Pick(float moisture) => moisture < .35f ? Dry : moisture < .65f ? Normal : Wet;
+    }
 
-        private static readonly BiomeRule[] Rules = {
-            // Underwater — depth bands based on elevation so shallow water hugs coastlines
-            Rule(0.00f, 0.03f, 0.0f, 1.0f, TerrainTextureType.WaterDeepSea, 0),
-            Rule(0.03f, 0.06f, 0.0f, 0.5f, TerrainTextureType.WaterDeepSea, 0),
-            Rule(0.03f, 0.06f, 0.5f, 1.0f, TerrainTextureType.WaterShallowSea, 0),
-            Rule(0.06f, 0.10f, 0.0f, 0.7f, TerrainTextureType.WaterShallowSea, 0),
-            Rule(0.06f, 0.10f, 0.7f, 1.0f, TerrainTextureType.WaterRunning, 0),
+    public sealed record BiomePalette(BiomeBand Lowlands, BiomeBand Midlands, BiomeBand Highlands) {
+        public static readonly BiomePalette Temperate = new(
+            new(PatchyDirt, PatchyGrassland, MarshSparseSwamp),
+            new(PackedDirt, Grassland, LushGrass),
+            new(SedimentaryRock, SemiBarrenRock, BarrenRock));
 
-            // Beach / coastal
-            Rule(0.10f, 0.18f, 0.0f, 0.4f, TerrainTextureType.SandYellow, 0),
-            Rule(0.10f, 0.18f, 0.4f, 0.7f, TerrainTextureType.SandGrey, 0),
-            Rule(0.10f, 0.18f, 0.7f, 1.0f, TerrainTextureType.SandRockStrewn, 0),
-
-            // Lowland
-            Rule(0.18f, 0.35f, 0.0f, 0.35f, TerrainTextureType.PatchyDirt, 1),
-            Rule(0.18f, 0.35f, 0.35f, 0.65f, TerrainTextureType.PatchyGrassland, 2),
-            Rule(0.18f, 0.35f, 0.65f, 1.0f, TerrainTextureType.MarshSparseSwamp, 3),
-
-            // Midland
-            Rule(0.35f, 0.55f, 0.0f, 0.35f, TerrainTextureType.PackedDirt, 1),
-            Rule(0.35f, 0.55f, 0.35f, 0.65f, TerrainTextureType.Grassland, 2),
-            Rule(0.35f, 0.55f, 0.65f, 1.0f, TerrainTextureType.LushGrass, 3),
-
-            // Highland
-            Rule(0.55f, 0.75f, 0.0f, 0.35f, TerrainTextureType.SedimentaryRock, 0),
-            Rule(0.55f, 0.75f, 0.35f, 0.65f, TerrainTextureType.SemiBarrenRock, 0),
-            Rule(0.55f, 0.75f, 0.65f, 1.0f, TerrainTextureType.BarrenRock, 0),
-
-            // Mountain / alpine
-            Rule(0.75f, 0.90f, 0.0f, 0.5f, TerrainTextureType.BarrenRock, 0),
-            Rule(0.75f, 0.90f, 0.5f, 1.0f, TerrainTextureType.Snow, 0),
-
-            // Peaks
-            Rule(0.90f, 1.01f, 0.0f, 0.5f, TerrainTextureType.Snow, 0),
-            Rule(0.90f, 1.01f, 0.5f, 1.0f, TerrainTextureType.Ice, 0),
+        public static readonly IReadOnlyDictionary<string, BiomePalette> Presets = new Dictionary<string, BiomePalette> {
+            ["Temperate"] = Temperate,
+            ["Desert"] = new(new(SandYellow, SandGrey, PatchyDirt), new(SandRockStrewn, SandYellow, PackedDirt),
+                new(BarrenRock, SedimentaryRock, SemiBarrenRock)),
+            ["Wetlands"] = new(new(MudRichDirt, MarshSparseSwamp, MarshSparseSwamp), new(PatchyGrassland, LushGrass, MarshSparseSwamp),
+                new(PatchyDirt, Grassland, LushGrass)),
+            ["Alpine"] = new(new(PatchyGrassland, Grassland, LushGrass), new(SemiBarrenRock, Snow, Snow),
+                new(BarrenRock, Snow, Ice)),
+            ["Volcanic"] = new(new(SandGrey, PackedDirt, MudRichDirt), new(SedimentaryRock, BarrenRock, ObsidianPlain),
+                new(BarrenRock, ObsidianPlain, ObsidianPlain))
         };
 
-        private static BiomeRule Rule(float minE, float maxE, float minM, float maxM, TerrainTextureType type, byte scenery)
-            => new() { MinElev = minE, MaxElev = maxE, MinMoist = minM, MaxMoist = maxM, Type = type, Scenery = scenery };
+        // Fall back to the original land slots when a legacy project only has a placeholder region.
+        // Additional terrain slots must be present in the loaded DAT, and road is a separate flag.
+        public static TerrainTextureType[] AvailableLandTypes(Region region) {
+            var available = region.LandSurf?.TexMerge.TerrainDesc.Select(d => d.TerrainType).ToHashSet();
+            return Enum.GetValues<TerrainTextureType>()
+                .Where(t => (int)t is >= 0 and <= 15 || ((int)t is 21 or >= 24 and <= 31 &&
+                    available?.Contains(t) == true && (int)t < region.TerrainTypes.Count))
+                .ToArray();
+        }
+    }
 
-        /// <summary>
-        /// Assigns terrain type and scenery for each vertex based on elevation and moisture.
-        /// Sea level threshold remaps the elevation bands so underwater is below seaLevel.
-        /// </summary>
+    public static class BiomeMapper {
         public static void Assign(
-            float[,] elevation, float[,] moisture,
-            float seaLevelNorm,
+            float[,] elevation, float[,] moisture, float seaLevelNorm,
             out byte[,] terrainTypes, out byte[,] sceneryIndices,
-            int width, int height) {
+            int width, int height, BiomePalette? palette = null, Region? region = null) {
 
+            palette ??= BiomePalette.Temperate;
             terrainTypes = new byte[width, height];
             sceneryIndices = new byte[width, height];
-
             for (int x = 0; x < width; x++) {
                 for (int y = 0; y < height; y++) {
-                    float e = RemapElevation(elevation[x, y], seaLevelNorm);
+                    float raw = elevation[x, y];
                     float m = moisture[x, y];
-
-                    var (type, scenery) = Classify(e, m);
+                    var type = Classify(raw, m, seaLevelNorm, palette);
+                    int index = (int)type;
+                    if ((uint)index >= 32) throw new ArgumentException($"Invalid terrain slot {index}.");
                     terrainTypes[x, y] = (byte)type;
-                    sceneryIndices[x, y] = scenery;
+                    // Each terrain has its own list of scenery indices. Some DM records have none.
+                    int scenery = type switch {
+                        PackedDirt or PatchyDirt or MudRichDirt => 1,
+                        Grassland or PatchyGrassland => 2,
+                        MarshSparseSwamp or LushGrass or ForestFloor or Moss or DarkMoss => 3,
+                        _ => 0
+                    };
+                    if (region != null && (index >= region.TerrainTypes.Count ||
+                        scenery >= region.TerrainTypes[index].SceneTypeIndices.Count))
+                        scenery = 0;
+                    sceneryIndices[x, y] = (byte)scenery;
                 }
             }
         }
 
-        private static (TerrainTextureType type, byte scenery) Classify(float elev, float moisture) {
-            for (int i = 0; i < Rules.Length; i++) {
-                ref readonly var r = ref Rules[i];
-                if (elev >= r.MinElev && elev < r.MaxElev && moisture >= r.MinMoist && moisture < r.MaxMoist)
-                    return (r.Type, r.Scenery);
+        private static TerrainTextureType Classify(float raw, float m, float seaLevel, BiomePalette palette) {
+            if (raw <= seaLevel) {
+                float depth = seaLevel > 0 ? raw / seaLevel : 0;
+                if (depth < .3f || (depth < .6f && m < .5f)) return WaterDeepSea;
+                return depth >= .6f && m >= .7f ? WaterRunning : WaterShallowSea;
             }
-            return (TerrainTextureType.Grassland, 1);
-        }
 
-        /// <summary>
-        /// Remaps raw [0,1] elevation so that the sea level threshold maps to the
-        /// underwater/land boundary (0.10 in the biome table).
-        /// </summary>
-        private static float RemapElevation(float raw, float seaLevelNorm) {
-            const float seaBoundary = 0.10f;
-            if (raw <= seaLevelNorm) {
-                return raw / seaLevelNorm * seaBoundary;
-            }
-            return seaBoundary + (raw - seaLevelNorm) / (1f - seaLevelNorm) * (1f - seaBoundary);
+            // Keep the shoreline and summit bands intact when editing inland biomes.
+            float e = .1f + (raw - seaLevel) / (1f - seaLevel) * .9f;
+            if (e < .18f) return m < .4f ? SandYellow : m < .7f ? SandGrey : SandRockStrewn;
+            if (e < .35f) return palette.Lowlands.Pick(m);
+            if (e < .55f) return palette.Midlands.Pick(m);
+            if (e < .75f) return palette.Highlands.Pick(m);
+            if (e < .90f) return m < .5f ? BarrenRock : Snow;
+            return m < .5f ? Snow : Ice;
         }
     }
 }

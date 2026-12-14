@@ -7,7 +7,10 @@ using Avalonia.Media.Imaging;
 using CommunityToolkit.Mvvm.Input;
 using DialogHostAvalonia;
 using System;
-using System.Runtime.InteropServices;
+using System.Linq;
+using System.IO;
+using Acme.Dat;
+using WorldBuilder.Shared.Documents;
 using System.Threading.Tasks;
 
 namespace WorldBuilder.Editors.Landscape.WorldGen {
@@ -25,13 +28,14 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         private const int WorldSize = 254;
         private const double MapScale = (double)MapDisplaySize / WorldSize;
 
-        public static async Task<WorldGeneratorParams?> ShowDialog(byte[]? minimapHeights = null) {
+        public static async Task<WorldGeneratorResult?> ShowDialog(Region region,
+            Func<WorldGeneratorParams, Task<WorldGeneratorResult>> generate, byte[]? minimapHeights = null, string projectDirectory = "") {
             WorldGeneratorParams? result = null;
 
             int selX = 100, selY = 100, selW = 20, selH = 20;
             bool isFullWorld = false;
 
-            var mapBitmap = BuildMinimapBitmap(minimapHeights);
+            using var mapBitmap = BuildMinimapBitmap(minimapHeights);
             var mapImage = new Image {
                 Source = mapBitmap,
                 Width = MapDisplaySize,
@@ -127,7 +131,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                 }
             };
 
-            var seedBox = new TextBox { Text = "0", Width = 120, FontSize = 12 };
+            var seedBox = new TextBox { Text = new Random().Next(1, 999999).ToString(), Width = 120, FontSize = 12 };
             var randomizeBtn = new Button {
                 Content = "\u21bb", FontSize = 14, Padding = new Thickness(6, 2),
                 Command = new RelayCommand(() => seedBox.Text = new Random().Next(1, 999999).ToString())
@@ -183,11 +187,73 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             var roughnessSlider = new Slider { Minimum = 0, Maximum = 1, Value = 0.5, Width = 180 };
             var seaLevelBox = new NumericUpDown { Value = 20, Minimum = 5, Maximum = 50, Width = 90, FontSize = 12 };
             var mountainScaleSlider = new Slider { Minimum = 0.3, Maximum = 2.0, Value = 1.0, Width = 180 };
+            var humidity = new Slider { Minimum = -0.5, Maximum = 0.5, Value = 0, Width = 180 };
+            var biomeScale = new NumericUpDown { Value = 1, Minimum = 0.25m, Maximum = 4, Increment = 0.25m, Width = 100 };
+            var types = BiomePalette.AvailableLandTypes(region);
+            var presets = ProjectBiome.Load(projectDirectory, types, out int ignored);
+            var preset = new ComboBox { ItemsSource = presets.Select(p => p.Name).ToArray(), SelectedIndex = 0, Width = 200 };
+            var choices = new ComboBox[9];
+            var customBiomes = new StackPanel { Spacing = 5 };
+            for (int i = 0; i < choices.Length; i++) {
+                choices[i] = new ComboBox { ItemsSource = types, Width = 190, FontSize = 12 };
+                var altitude = i < 3 ? "Lowland" : i < 6 ? "Midland" : "Highland";
+                var climate = (i % 3) switch { 0 => "dry", 1 => "normal", _ => "wet" };
+                customBiomes.Children.Add(MakeRow($"{altitude} / {climate}", choices[i]));
+            }
+            void LoadPreset() {
+                if (preset.SelectedIndex < 0) return;
+                var selected = presets[preset.SelectedIndex];
+                var palette = selected.Palette;
+                humidity.Value = selected.Humidity;
+                biomeScale.Value = selected.Scale;
+                int slot = 0;
+                foreach (var band in new[] { palette.Lowlands, palette.Midlands, palette.Highlands }) {
+                    foreach (var type in new[] { band.Dry, band.Normal, band.Wet })
+                        choices[slot++].SelectedIndex = Array.IndexOf(types, type);
+                }
+            }
+            BiomeBand ReadBand(int start) => new(types[choices[start].SelectedIndex],
+                types[choices[start + 1].SelectedIndex], types[choices[start + 2].SelectedIndex]);
+            preset.SelectionChanged += (_, _) => LoadPreset();
+            LoadPreset();
+            var name = new TextBox { Watermark = "My biome name", Width = 195, MaxLength = 50 };
+            var saved = new TextBlock { TextWrapping = TextWrapping.Wrap, FontSize = 12,
+                Text = ignored == 0 ? "" : $"Skipped {ignored} damaged or incompatible biome presets." };
+            var save = new Button { Content = "Save as new biome", IsEnabled = !string.IsNullOrEmpty(projectDirectory) };
+            save.Click += (_, _) => {
+                if (choices.Any(c => c.SelectedIndex < 0)) {
+                    saved.Text = "Select all nine terrain types before saving.";
+                    return;
+                }
+                try {
+                    var item = new ProjectBiome(name.Text?.Trim() ?? "",
+                        new BiomePalette(ReadBand(0), ReadBand(3), ReadBand(6)), humidity.Value, biomeScale.Value ?? 1);
+                    item.Save(projectDirectory, types);
+                    presets.Add(item);
+                    preset.ItemsSource = presets.Select(p => p.Name).ToArray();
+                    preset.SelectedIndex = presets.Count - 1;
+                    name.Text = "";
+                    saved.Text = $"Saved {item.Name} in this project. Select it under Starting palette.";
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException) {
+                    saved.Text = ex.Message;
+                }
+            };
+            customBiomes.Children.Add(new StackPanel {
+                Orientation = Orientation.Horizontal, Spacing = 6, Children = { name, save }
+            });
+            customBiomes.Children.Add(saved);
+            var townSize = new ComboBox {
+                ItemsSource = new[] { "Adapt to terrain", "Hamlets", "Villages", "Towns", "Cities" },
+                SelectedIndex = 0, Width = 200
+            };
+            var spacing = new NumericUpDown { Value = 0, Minimum = 0, Maximum = 254, Width = 90, FontSize = 12 };
+            var error = new TextBlock { IsVisible = false, TextWrapping = TextWrapping.Wrap, FontSize = 12 };
             var townCountBox = new NumericUpDown { Value = 5, Minimum = 0, Maximum = 50, Width = 90, FontSize = 12 };
             var roadsCheck = new CheckBox { Content = "Generate roads", IsChecked = true, FontSize = 12 };
             var buildingsCheck = new CheckBox { Content = "Generate buildings", IsChecked = true, FontSize = 12 };
             var retailTownBuildingsCheck = new CheckBox {
-                Content = "Retail town buildings only (from loaded cell.dat)",
+                Content = "Only use buildings from existing towns",
                 IsChecked = false,
                 FontSize = 12,
                 Opacity = 0.95
@@ -227,7 +293,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                 Children = {
                     new TextBlock { Text = "Generate World", FontSize = 18, FontWeight = FontWeight.Bold },
                     new TextBlock {
-                        Text = "Procedurally generate terrain with biomes, towns, and roads.\nThis will overwrite all existing terrain, objects, and dungeons in the region.",
+                        Text = "Choose an area and preview the terrain and settlements. Changes apply only after review.",
                         FontSize = 12, Opacity = 0.7, TextWrapping = TextWrapping.Wrap
                     },
                     new Separator { Margin = new Thickness(0, 4) },
@@ -250,17 +316,32 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                     MakeRow("Mountain Scale:", mountainScaleSlider),
 
                     new Separator { Margin = new Thickness(0, 4) },
+                    new TextBlock { Text = "Biomes", FontSize = 14, FontWeight = FontWeight.SemiBold },
+                    MakeRow("Starting palette", preset),
+                    MakeRow("Dry to wet", humidity),
+                    MakeRow("Biome scale", biomeScale),
+                    new TextBlock {
+                        Text = "Lower scales make smaller patches. Choosing a palette loads its terrain, moisture and scale.",
+                        FontSize = 11, Opacity = 0.8, TextWrapping = TextWrapping.Wrap
+                    },
+                    new Expander { Header = "Customize terrain by height and moisture", Content = customBiomes },
+
+                    new Separator { Margin = new Thickness(0, 4) },
                     new TextBlock { Text = "Civilization", FontSize = 14, FontWeight = FontWeight.SemiBold },
                     MakeRow("Town Count:", townCountBox),
+                    MakeRow("Town size", townSize),
+                    MakeRow("Min. spacing", spacing),
+                    new TextBlock { Text = "Spacing is in landblocks. Use 0 for automatic spacing.", FontSize = 11, Opacity = 0.8 },
                     roadsCheck,
                     buildingsCheck,
                     new TextBlock {
-                        Text = "Uses landblocks with several buildings + outdoor clutter, like retail towns. Requires retail (or full) cell.dat.",
+                        Text = "Town buildings come from landblocks with multiple buildings and outdoor objects in the loaded DATs.",
                         FontSize = 10, Opacity = 0.55, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(22, 0, 0, 0)
                     },
                     retailTownBuildingsCheck,
 
                     new Separator { Margin = new Thickness(0, 4) },
+                    error,
                     new StackPanel {
                         Orientation = Orientation.Horizontal,
                         HorizontalAlignment = HorizontalAlignment.Right,
@@ -271,9 +352,18 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                                 Command = new RelayCommand(() => DialogHost.Close("MainDialogHost"))
                             },
                             new Button {
-                                Content = "Generate",
+                                Content = "Preview",
                                 Command = new RelayCommand(() => {
-                                    int.TryParse(seedBox.Text, out int seed);
+                                    if (!int.TryParse(seedBox.Text, out int seed) || seed == 0) {
+                                        error.Text = "Enter a nonzero integer seed or use the randomize button.";
+                                        error.IsVisible = true;
+                                        return;
+                                    }
+                                    if (choices.Any(c => c.SelectedIndex < 0)) {
+                                        error.Text = "Select a texture for each biome.";
+                                        error.IsVisible = true;
+                                        return;
+                                    }
                                     result = new WorldGeneratorParams {
                                         Seed = seed,
                                         FullWorld = isFullWorld,
@@ -287,6 +377,11 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                                         Roughness = (float)roughnessSlider.Value,
                                         SeaLevelIndex = (int)(seaLevelBox.Value ?? 20),
                                         MountainScale = (float)mountainScaleSlider.Value,
+                                        Biomes = new BiomePalette(ReadBand(0), ReadBand(3), ReadBand(6)),
+                                        Humidity = (float)humidity.Value,
+                                        BiomeScale = (float)(biomeScale.Value ?? 1),
+                                        TownSpacing = (float)(spacing.Value ?? 0),
+                                        TownSize = townSize.SelectedIndex - 1,
                                         TownCount = (int)(townCountBox.Value ?? 5),
                                         GenerateRoads = roadsCheck.IsChecked == true,
                                         GenerateBuildings = buildingsCheck.IsChecked == true,
@@ -306,8 +401,123 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                 VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Auto
             };
 
-            await DialogHost.Show(scrollWrapper, "MainDialogHost");
-            return result;
+            while (true) {
+                result = null;
+                await DialogHost.Show(scrollWrapper, "MainDialogHost");
+                if (result == null) return null;
+                error.IsVisible = false;
+                try {
+                    var proposal = await generate(result);
+                    var action = await Review(result, proposal);
+                    if (action == ReviewAction.Apply) return proposal;
+                    if (action == ReviewAction.Cancel) return null;
+                }
+                catch (Exception ex) {
+                    error.Text = $"Preview failed. {ex.Message}";
+                    error.IsVisible = true;
+                }
+            }
+        }
+
+        private enum ReviewAction { Cancel, Edit, Apply }
+
+        private static async Task<ReviewAction> Review(WorldGeneratorParams p, WorldGeneratorResult result) {
+            var action = ReviewAction.Cancel;
+            Button Choose(string label, ReviewAction choice) => new() {
+                Content = label,
+                Command = new RelayCommand(() => {
+                    action = choice;
+                    DialogHost.Close("MainDialogHost");
+                })
+            };
+            int occupiedCount = result.SettlementBlocks.Count();
+            var replace = new CheckBox {
+                Content = $"Replace existing objects in the {occupiedCount} blocks receiving town objects",
+                FontSize = 12, IsVisible = occupiedCount > 0, IsChecked = false
+            };
+            using var bitmap = RenderPlan(p, result);
+            var panel = new StackPanel {
+                Margin = new Thickness(22), Width = 460, Spacing = 9,
+                Children = {
+                    new TextBlock { Text = $"Preview   ·   Seed {result.Seed}", FontSize = 18, FontWeight = FontWeight.Bold },
+                    new TextBlock {
+                        Text = $"Landblocks ({p.StartX}, {p.StartY}) to ({p.StartX + p.Width - 1}, {p.StartY + p.Height - 1})",
+                        FontSize = 12
+                    },
+                    new Image { Source = bitmap, Width = 440, Height = 285, Stretch = Stretch.Uniform },
+                    new TextBlock {
+                        Text = "Gold marks settlements. Pale lines show roads.", Opacity = .8, FontSize = 11,
+                        HorizontalAlignment = HorizontalAlignment.Center
+                    },
+                    new TextBlock {
+                        Text = $"{result.Towns.Count} of {p.TownCount} settlement sites   ·   {result.TotalBuildingsPlaced} buildings   ·   {result.TotalDecorationsPlaced} decorations",
+                        FontSize = 12
+                    },
+                    new TextBlock {
+                        Text = "For more towns, reduce spacing or increase the amount of flat, dry land.",
+                        TextWrapping = TextWrapping.Wrap, FontSize = 12, IsVisible = result.Towns.Count < p.TownCount
+                    },
+                    new TextBlock {
+                        Text = "No buildings fit. Check the loaded building catalog or try a larger area.",
+                        TextWrapping = TextWrapping.Wrap, FontSize = 12,
+                        IsVisible = p.GenerateBuildings && result.Towns.Count > 0 && result.TotalBuildingsPlaced == 0
+                    },
+                    new Separator(),
+                    new TextBlock {
+                        Text = $"Apply replaces base terrain across {result.TerrainChanges.Count:N0} landblocks. The outer seam, dungeons and terrain layers stay intact. Existing objects keep their original height and may need adjustment.",
+                        FontSize = 12, TextWrapping = TextWrapping.Wrap
+                    },
+                    replace,
+                    new StackPanel {
+                        Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Spacing = 10,
+                        Children = { Choose("Cancel", ReviewAction.Cancel), Choose("Adjust settings", ReviewAction.Edit),
+                            Choose("Apply to project", ReviewAction.Apply) }
+                    }
+                }
+            };
+            await DialogHost.Show(new ScrollViewer { Content = panel, MaxHeight = 700 }, "MainDialogHost");
+            result.ReplaceTownObjects = occupiedCount > 0 && replace.IsChecked == true;
+            return action;
+        }
+
+        private static WriteableBitmap RenderPlan(WorldGeneratorParams p, WorldGeneratorResult result) {
+            const int size = 480;
+            int width = Math.Max(1, p.Width * size / Math.Max(p.Width, p.Height));
+            int height = Math.Max(1, p.Height * size / Math.Max(p.Width, p.Height));
+            var bitmap = new WriteableBitmap(new PixelSize(width, height), new Vector(96, 96),
+                Avalonia.Platform.PixelFormat.Bgra8888, Avalonia.Platform.AlphaFormat.Premul);
+            using var fb = bitmap.Lock();
+            // Display the exact packed terrain being reviewed, north up, without re-running the generator.
+            unsafe {
+                for (int row = 0; row < height; row++) {
+                    var pixels = (uint*)((byte*)fb.Address + row * fb.RowBytes);
+                    for (int col = 0; col < width; col++) {
+                        int x = (2 * col + 1) * p.Width * 4 / width;
+                        int y = (2 * (height - 1 - row) + 1) * p.Height * 4 / height;
+                        ushort key = (ushort)(((p.StartX + x / 8) << 8) | (p.StartY + y / 8));
+                        var entry = new TerrainEntry(result.TerrainChanges[key][(byte)(x % 8 * 9 + y % 8)]);
+                        pixels[col] = entry.Road != 0 ? 0xFFFFF3CDu : entry.Type switch {
+                            0 or 6 => 0xFF433F45u, 1 or 9 => 0xFF78A85Cu, 2 or 27 => 0xFFB3DEEFu,
+                            3 or 21 or 28 or 29 => 0xFF326D43u, 4 or 5 => 0xFF496E69u, 7 or 8 => 0xFF9B7350u,
+                            10 => 0xFFE4C787u, 11 or 12 => 0xFFBAB3A6u, 13 or 14 => 0xFF81776Cu,
+                            15 => 0xFFF1F5F8u, 16 or 17 or 18 or 19 => 0xFF3D879Eu, 20 => 0xFF204B74u,
+                            _ => 0xFF994630u
+                        };
+                    }
+                }
+                foreach (var town in result.Towns) {
+                    int cx = (int)((town.CenterLbX - p.StartX + .5f) * width / p.Width);
+                    int cy = height - 1 - (int)((town.CenterLbY - p.StartY + .5f) * height / p.Height);
+                    for (int row = Math.Max(0, cy - 5); row <= Math.Min(height - 1, cy + 5); row++) {
+                        var pixels = (uint*)((byte*)fb.Address + row * fb.RowBytes);
+                        for (int col = Math.Max(0, cx - 5); col <= Math.Min(width - 1, cx + 5); col++) {
+                            int dist = Math.Abs(row - cy) + Math.Abs(col - cx);
+                            if (dist <= 5) pixels[col] = dist <= 3 ? 0xFFFFC737u : 0xFF332919u;
+                        }
+                    }
+                }
+            }
+            return bitmap;
         }
 
         private static WriteableBitmap BuildMinimapBitmap(byte[]? heights) {

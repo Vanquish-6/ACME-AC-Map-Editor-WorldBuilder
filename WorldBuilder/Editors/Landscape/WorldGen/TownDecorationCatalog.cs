@@ -12,13 +12,15 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
     /// </summary>
     public static class TownDecorationCatalog {
         private static List<uint>? _cachedDecorations;
+        private static WeakReference<IDatReaderWriter>? _source;
         private static readonly object _lock = new();
 
         public static IReadOnlyList<uint> GetDecorations(IDatReaderWriter dats) {
-            if (_cachedDecorations != null) return _cachedDecorations;
             lock (_lock) {
-                if (_cachedDecorations != null) return _cachedDecorations;
+                if (_cachedDecorations != null && _source != null && _source.TryGetTarget(out var reader)
+                    && ReferenceEquals(reader, dats)) return _cachedDecorations;
                 _cachedDecorations = Scan(dats);
+                _source = new(dats);
                 return _cachedDecorations;
             }
         }
@@ -44,6 +46,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             var result = decorationCounts
                 .Where(kv => !buildingModelIds.Contains(kv.Key) && kv.Value >= 2)
                 .OrderByDescending(kv => kv.Value)
+                .ThenBy(kv => kv.Key)
                 .Select(kv => kv.Key)
                 .ToList();
 
@@ -61,7 +64,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
 
             if (lbi.Objects == null) return;
             foreach (var obj in lbi.Objects) {
-                if (obj.Id == 0) continue;
+                if ((obj.Id >> 24) is not (0x01 or 0x02)) continue;
                 decorationCounts.TryGetValue(obj.Id, out int count);
                 decorationCounts[obj.Id] = count + 1;
             }

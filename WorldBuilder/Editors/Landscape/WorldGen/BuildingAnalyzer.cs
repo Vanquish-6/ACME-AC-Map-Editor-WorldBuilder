@@ -17,6 +17,16 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         private static Dictionary<uint, RetailTownBuildingScanner.RetailTownModelStats>? _cachedRetailTownStats;
         private static List<BuildingProfile>? _cachedProfiles;
         private static readonly object _lock = new();
+        private static WeakReference<IDatReaderWriter>? _source;
+
+        private static void UseSource(IDatReaderWriter dats) {
+            if (_source != null && _source.TryGetTarget(out var old) && ReferenceEquals(old, dats)) return;
+            _source = new(dats);
+            _cachedProfiles = null;
+            _cachedRetailTownStats = null;
+            _cachedEditorCompleteBuildings = null;
+            _cachedTownBuildings = null;
+        }
 
         /// <summary>
         /// GfxObj / setup IDs that are known structural fragments (villa pieces, wall modules, etc.)
@@ -59,12 +69,11 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         }
 
         /// <summary>
-        /// Building models for the object browser: Setup DIDs (0x02xxxxxx) that reach real <see cref="EnvCell"/> records
-        /// from the building portal graph (see <see cref="BuildingProfile.CellCount"/>). GfxObj mesh shells are excluded.
-        /// Prefers entries that also pass <see cref="BuildingBlueprintCache.GetBlueprint"/> EnvCell snapshot count.
+        /// Building models from LandBlockInfo with an extractable interior. Standalone exterior meshes are excluded.
         /// </summary>
         public static IReadOnlyList<uint> GetEditorCompleteBuildingModelIds(IDatReaderWriter dats) {
             lock (_lock) {
+                UseSource(dats);
                 if (_cachedEditorCompleteBuildings != null) return _cachedEditorCompleteBuildings;
                 _cachedEditorCompleteBuildings = AnalyzeEditorComplete(dats);
                 return _cachedEditorCompleteBuildings;
@@ -76,9 +85,8 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         /// Filters based on interior cell count, portal structure, and occurrence patterns.
         /// </summary>
         public static IReadOnlyList<uint> GetTownBuildings(IDatReaderWriter dats, bool retailTownBuildingsOnly = false) {
-            if (_cachedTownBuildings != null && _cachedTownBuildingsRetailOnly == retailTownBuildingsOnly)
-                return _cachedTownBuildings;
             lock (_lock) {
+                UseSource(dats);
                 if (_cachedTownBuildings != null && _cachedTownBuildingsRetailOnly == retailTownBuildingsOnly)
                     return _cachedTownBuildings;
                 _cachedTownBuildings = Analyze(dats, retailTownBuildingsOnly);
@@ -98,8 +106,8 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         }
 
         private static Dictionary<uint, RetailTownBuildingScanner.RetailTownModelStats> GetOrBuildRetailTownStats(IDatReaderWriter dats) {
-            if (_cachedRetailTownStats != null) return _cachedRetailTownStats;
             lock (_lock) {
+                UseSource(dats);
                 if (_cachedRetailTownStats != null) return _cachedRetailTownStats;
                 _cachedRetailTownStats = RetailTownBuildingScanner.Scan(dats);
                 return _cachedRetailTownStats;
@@ -111,27 +119,28 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         /// <see cref="ClearCache"/> call. All higher-level callers share the same result.
         /// </summary>
         private static List<BuildingProfile> GetOrBuildProfiles(IDatReaderWriter dats, bool verbose = false) {
-            if (_cachedProfiles != null) return _cachedProfiles;
             lock (_lock) {
+                UseSource(dats);
                 if (_cachedProfiles != null) return _cachedProfiles;
                 _cachedProfiles = RunAnalysis(dats, verbose);
                 return _cachedProfiles;
             }
         }
 
-        /// <summary>Placeable buildings use Setup models (0x02xxxxxx). GfxObj (0x01) IDs are mesh shells, not objects.</summary>
-        private static bool IsSetupModelId(uint id) => (id & 0xFF000000) == 0x02000000;
+        // Both DM and EOR use GfxObj IDs for complete buildings. Only consider IDs found
+        // on BuildingInfo records, and require a real interior graph before placement.
+        private static bool IsBuildingModelId(uint id) => (id >> 24) is 0x01 or 0x02;
 
         /// <summary>
-        /// Catalog for object browser: Setup models with real <see cref="EnvCell"/> interiors + successful blueprint extract.
-        /// Drops GfxObj mesh shells, paired landblock modules, and known fragment IDs. Never uses “profile-only” fallback
+        /// Catalog for object browser with real <see cref="EnvCell"/> interiors and successful blueprint extraction.
+        /// Drops exterior-only mesh shells, paired landblock modules, and known fragment IDs. Never uses "profile-only" fallback
         /// (that re-admitted junk when blueprint extraction failed).
         /// </summary>
         private static List<uint> AnalyzeEditorComplete(IDatReaderWriter dats) {
             var profiles = GetOrBuildProfiles(dats);
 
             bool AllowedId(BuildingProfile p) =>
-                IsSetupModelId(p.ModelId) && !KnownStructuralPieceModelIds.Contains(p.ModelId);
+                IsBuildingModelId(p.ModelId) && !KnownStructuralPieceModelIds.Contains(p.ModelId);
 
             static List<uint> ValidateBlueprints(IEnumerable<BuildingProfile> cands, int minBlueprintCells, IDatReaderWriter dats,
                 out int failed) {
@@ -149,7 +158,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
 
             const int minPortals = 2;
 
-            // Tier 1: substantial interiors, not villa halves, Setup models only, blueprint must match.
+            // Tier 1: substantial interiors, no villa halves, blueprint must match.
             var tier1 = profiles
                 .Where(AllowedId)
                 .Where(p => !p.IsPairedHalf)
@@ -184,7 +193,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             lock (_lock) {
                 var profiles = GetOrBuildProfiles(dats);
                 return profiles
-                    .Where(p => IsSetupModelId(p.ModelId))
+                    .Where(p => IsBuildingModelId(p.ModelId))
                     .Where(p => !KnownStructuralPieceModelIds.Contains(p.ModelId))
                     .Where(p => !p.IsPairedHalf)
                     .Where(p => p.HasInterior && p.CellCount >= 4 && p.PortalCount >= 2)
@@ -209,7 +218,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             }
 
             var candidates = profiles
-                .Where(p => IsSetupModelId(p.ModelId))
+                .Where(p => IsBuildingModelId(p.ModelId))
                 .Where(p => !KnownStructuralPieceModelIds.Contains(p.ModelId))
                 .Where(p => p.HasInterior && p.CellCount >= 4 && p.PortalCount >= 2)
                 .Where(p => p.OccurrenceCount >= 2 && !p.IsPairedHalf)
@@ -222,7 +231,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
 
             if (candidates.Count == 0) {
                 candidates = profiles
-                    .Where(p => IsSetupModelId(p.ModelId))
+                    .Where(p => IsBuildingModelId(p.ModelId))
                     .Where(p => !KnownStructuralPieceModelIds.Contains(p.ModelId))
                     .Where(p => p.HasInterior && p.CellCount >= 3 && p.PortalCount >= 1)
                     .Where(p => p.OccurrenceCount >= 1 && p.AvgPerLandblock < 1.4f)

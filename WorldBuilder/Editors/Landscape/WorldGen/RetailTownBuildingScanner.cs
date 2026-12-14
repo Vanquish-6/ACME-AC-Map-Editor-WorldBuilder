@@ -29,8 +29,8 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         /// not a lone hut. Tuned from typical AC surface LBI patterns.
         /// </summary>
         public static bool IsTownLikeLandblock(LandBlockInfo lbi) {
-            int bCount = lbi.Buildings?.Count ?? 0;
-            if (bCount < 3) return false;
+            if (lbi.Buildings == null || lbi.Buildings.Count < 3) return false;
+            int bCount = lbi.Buildings.Count;
 
             int objCount = lbi.Objects?.Count ?? 0;
             if (objCount < 12) return false;

@@ -15,7 +15,9 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             var roadVertices = new HashSet<(ushort, byte)>();
             if (towns.Count < 2) return roadVertices;
 
-            var edges = BuildMST(towns);
+            // Build a separate tree on each island. Connecting the closest pair across a
+            // strait can otherwise leave two towns on the same island without a road.
+            var edges = BuildMST(towns, FindIslands(towns, elevation, seaLevelNorm, p));
 
             int verticesX = elevation.GetLength(0);
             int verticesY = elevation.GetLength(1);
@@ -33,13 +35,14 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
 
                 var rawPath = AStarPath(elevation, seaLevelNorm, ax, ay, bx, by, verticesX, verticesY);
                 var path = SmoothPath(rawPath);
+                if (path.Exists(v => elevation[v.x, v.y] <= seaLevelNorm)) path = rawPath;
                 foreach (var (vx, vy) in path) {
                     AddRoadVertex(roadVertices, vx, vy, p);
                     for (int dx = -1; dx <= 1; dx++) {
                         for (int dy = -1; dy <= 1; dy++) {
                             if (dx == 0 && dy == 0) continue;
                             int nx = vx + dx, ny = vy + dy;
-                            if (nx >= 0 && nx < verticesX && ny >= 0 && ny < verticesY)
+                            if (nx >= 0 && nx < verticesX && ny >= 0 && ny < verticesY && elevation[nx, ny] > seaLevelNorm)
                                 AddRoadVertex(roadVertices, nx, ny, p);
                         }
                     }
@@ -54,6 +57,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
         /// in adjacent landblocks to prevent road breaks at landblock edges.
         /// </summary>
         private static void AddRoadVertex(HashSet<(ushort, byte)> set, int vx, int vy, WorldGeneratorParams p) {
+            if (vx <= 0 || vy <= 0 || vx >= p.Width * 8 || vy >= p.Height * 8) return;
             int lbX = vx / 8;
             int lbY = vy / 8;
             int localX = vx % 8;
@@ -161,11 +165,40 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             return points;
         }
 
+        private static int[] FindIslands(List<TownSite> towns, float[,] elevation, float sea, WorldGeneratorParams p) {
+            int w = elevation.GetLength(0), h = elevation.GetLength(1);
+            var labels = new int[w, h];
+            var queue = new Queue<(int x, int y)>();
+            var result = new int[towns.Count];
+            for (int i = 0; i < towns.Count; i++) {
+                int x = (towns[i].CenterLbX - p.StartX) * 8 + 4;
+                int y = (towns[i].CenterLbY - p.StartY) * 8 + 4;
+                if (x <= 0 || x >= w - 1 || y <= 0 || y >= h - 1 || elevation[x, y] <= sea) continue;
+                if (labels[x, y] == 0) {
+                    void Visit(int u, int v) {
+                        if (u <= 0 || v <= 0 || u >= w - 1 || v >= h - 1 ||
+                            labels[u, v] != 0 || elevation[u, v] <= sea) return;
+                        labels[u, v] = i + 1;
+                        queue.Enqueue((u, v));
+                    }
+                    Visit(x, y);
+                    while (queue.Count > 0) {
+                        var (u, v) = queue.Dequeue();
+                        Visit(u + 1, v); Visit(u - 1, v);
+                        Visit(u, v + 1); Visit(u, v - 1);
+                    }
+                }
+                result[i] = labels[x, y];
+            }
+            return result;
+        }
+
         /// <summary>Kruskal's MST over town indices.</summary>
-        private static List<(int a, int b)> BuildMST(List<TownSite> towns) {
+        private static List<(int a, int b)> BuildMST(List<TownSite> towns, int[] islands) {
             var edges = new List<(float dist, int a, int b)>();
             for (int i = 0; i < towns.Count; i++) {
                 for (int j = i + 1; j < towns.Count; j++) {
+                    if (islands[i] == 0 || islands[i] != islands[j]) continue;
                     float dx = towns[i].CenterLbX - towns[j].CenterLbX;
                     float dy = towns[i].CenterLbY - towns[j].CenterLbY;
                     edges.Add((MathF.Sqrt(dx * dx + dy * dy), i, j));
@@ -209,10 +242,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             int[] dy = { -1, -1, -1, 0, 0, 1, 1, 1 };
             float[] dCost = { 1.414f, 1f, 1.414f, 1f, 1f, 1.414f, 1f, 1.414f };
 
-            int maxIter = w * h;
-            int iter = 0;
-
-            while (open.Count > 0 && iter++ < maxIter) {
+            while (open.Count > 0) {
                 var current = open.Dequeue();
                 if (current == goal) break;
 
@@ -224,12 +254,13 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                 for (int d = 0; d < 8; d++) {
                     int nx = current.x + dx[d];
                     int ny = current.y + dy[d];
-                    if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+                    if (nx <= 0 || nx >= w - 1 || ny <= 0 || ny >= h - 1 || elevation[nx, ny] <= seaLevelNorm) continue;
+                    if (dx[d] != 0 && dy[d] != 0 &&
+                        (elevation[nx, current.y] <= seaLevelNorm || elevation[current.x, ny] <= seaLevelNorm)) continue;
                     if (closed.Contains((nx, ny))) continue;
 
                     float slopeCost = MathF.Abs(elevation[nx, ny] - elevation[current.x, current.y]) * 50f;
-                    float waterCost = elevation[nx, ny] < seaLevelNorm ? 100f : 0f;
-                    float moveCost = dCost[d] + slopeCost + waterCost;
+                    float moveCost = dCost[d] + slopeCost;
                     float tentG = curG + moveCost;
 
                     var neighbor = (nx, ny);

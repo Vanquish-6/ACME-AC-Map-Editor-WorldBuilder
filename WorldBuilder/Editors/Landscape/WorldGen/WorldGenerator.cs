@@ -12,7 +12,8 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             Region region,
             Action<string>? progress = null) {
 
-            var rng = p.Seed != 0 ? new Random(p.Seed) : new Random();
+            if (p.Seed == 0) p = p with { Seed = new Random().Next(1, int.MaxValue) };
+            var rng = new Random(p.Seed);
             var noise = new SimplexNoise(rng.Next());
             var heightTable = region.LandDefs.LandHeightTable;
 
@@ -27,6 +28,18 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                 Width = regionW,
                 Height = regionH
             };
+            if (regionW < 2 || regionH < 2 || regionW > 254 || regionH > 254 ||
+                startX < 0 || startY < 0 || startX > 254 - regionW || startY > 254 - regionH)
+                throw new ArgumentException("Select a region inside the world with at least two landblocks per side.");
+            if (p.TownCount is < 0 or > 50 || p.TownSize is < -1 or > 3 ||
+                !float.IsFinite(p.TownSpacing) || p.TownSpacing < 0 ||
+                !float.IsFinite(p.BiomeScale) || p.BiomeScale <= 0 || !float.IsFinite(p.Humidity))
+                throw new ArgumentException("Invalid settlement or climate settings.");
+            if (heightTable.Length != 256 || heightTable[^1] <= heightTable[0])
+                throw new ArgumentException("This region needs a valid 256-entry land height table.");
+            for (int i = 0; i < heightTable.Length; i++)
+                if (!float.IsFinite(heightTable[i]) || (i > 0 && heightTable[i] < heightTable[i - 1]))
+                    throw new ArgumentException("The land height table must be finite and sorted.");
 
             int verticesX = regionW * 8 + 1;
             int verticesY = regionH * 8 + 1;
@@ -54,7 +67,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             progress?.Invoke("Assigning biomes...");
             BiomeMapper.Assign(elevation, moisture, seaLevelNorm,
                 out var terrainTypes, out var sceneryIndices,
-                verticesX, verticesY);
+                verticesX, verticesY, p.Biomes, region);
 
             progress?.Invoke("Placing towns...");
             var towns = p.TownCount > 0
@@ -76,7 +89,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                 BuildingAnalyzer.AnalyzeAll(dats);
 
                 progress?.Invoke("Placing buildings and decorations...");
-                placeResult = BuildingPlacer.Place(towns, elevation, heightTable, seaLevelNorm, effectiveParams, dats, rng);
+                placeResult = BuildingPlacer.Place(towns, elevation, heightTable, seaLevelNorm, effectiveParams, dats, rng, roadVertices);
             }
 
             progress?.Invoke("Packing terrain data...");
@@ -129,6 +142,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
                             byte vertexIdx = (byte)(cx * 9 + cy);
                             if (roadVertices != null && roadVertices.Contains((lbKey, vertexIdx))) {
                                 road = 1;
+                                scenery = 0;
                             }
 
                             var entry = new TerrainEntry(road, scenery, type, heightIdx);
@@ -144,6 +158,7 @@ namespace WorldBuilder.Editors.Landscape.WorldGen {
             }
 
             return new WorldGeneratorResult {
+                Seed = p.Seed,
                 TerrainChanges = terrainChanges,
                 BuildingPlacements = placeResult?.Buildings ?? new(),
                 DecorationPlacements = placeResult?.Decorations ?? new(),
