@@ -47,22 +47,28 @@ jobs:
         fi
         
         echo "📥 Downloading installer from: $ASSET_URL"
-        curl -L -o "ACME-WorldBuilderInstall-${{ steps.version.outputs.version }}.exe" "$ASSET_URL"
+        curl --fail --retry 3 -L -o "ACME-WorldBuilderInstall-${{ steps.version.outputs.version }}.exe" "$ASSET_URL"
 
     - name: Create changelog file
+      env:
+        RELEASE_NOTES: ${{ github.event.release.body }}
       run: |
-        echo "${{ github.event.release.body }}" > "${{ steps.version.outputs.version }}.md"
+        printf '%s\n' "$RELEASE_NOTES" | sed '/^<!-- updater-only -->$/d' > "${{ steps.version.outputs.version }}.md"
 
     - name: Generate updated appcast
       run: |
         cd appcast
         
-        # Download existing appcast if it exists
-        curl -f -o appcast.xml https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/appcast.xml || true
+        # Preserve the latest Edge installer even while the Pages CDN is refreshing.
+        if git show origin/gh-pages:appcast.xml > appcast.xml; then
+          test -s appcast.xml
+        else
+          curl --fail --retry 3 -L -o appcast.xml https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}/appcast.xml
+        fi
         
         # Remove all stable channel releases from existing appcast (we'll re-add them)
         if [ -f appcast.xml ]; then
-          python3 ${{ github.workspace }}/.github/scripts/clean_appcast.py appcast.xml stable || true
+          python3 ${{ github.workspace }}/.github/scripts/clean_appcast.py appcast.xml stable
         fi
         
         # Generate new appcast with stable channel
@@ -100,18 +106,16 @@ jobs:
         commit_message: 'Update appcast for release ${{ steps.version.outputs.version }}'
 
     - name: Post to Discord
-      if: success()
+      if: success() && !contains(github.event.release.body, '<!-- updater-only -->')
+      id: discord
       continue-on-error: true
       run: |
         # Get the installer download URL
         INSTALLER_URL="https://github.com/${{ github.repository }}/releases/download/${{ github.event.release.tag_name }}/ACME-WorldBuilderInstall-${{ steps.version.outputs.version }}.exe"
         
         # Prepare the release notes (escape quotes and newlines for JSON)
-        RELEASE_NOTES=$(cat << 'HEREDOC' | jq -Rs .
-        ${{ github.event.release.body }}
-        HEREDOC
-        )
-        
+        RELEASE_NOTES=$(jq -Rs . < "${{ steps.version.outputs.version }}.md")
+
         # Create Discord embed
         cat << EOF > discord_payload.json
         {

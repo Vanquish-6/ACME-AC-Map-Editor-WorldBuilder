@@ -9,7 +9,7 @@ This guide explains how to install the app, create a project, move between tools
 ACME WorldBuilder is a desktop editor for **Asheron's Call** client data. It supports two DAT modes:
 
 - **Retail DAT projects**: full editor workflow with export to updated `client_*.dat` files.
-- **Legacy pre-ToD DAT projects**: read-only viewing for older `cell.dat` / `portal.dat` layouts.
+- **Legacy pre-ToD DAT projects**: viewing, supported edits, and export to `cell.dat` / `portal.dat`. Monster Builder can add new models to supported Dark Majesty client archives.
 
 Some tools also talk to a **MySQL world database** (weenies, creatures, export helpers).
 
@@ -49,7 +49,7 @@ The project file points at that DAT path and stores **SQLite** project data (ter
 
 From the splash screen, pick a **recent** project or browse to a `.wbproj`. The app reloads the linked DATs and project database.
 
-If the project points at a **legacy pre-ToD** DAT set, the app opens with a clear **read-only** banner. Landscape viewing stays available, but export and retail-only editors are disabled.
+If the project points at a **legacy pre-ToD** DAT set, the app shows a legacy-mode banner. File → Export DATs writes `cell.dat` and `portal.dat`; tools that require retail data remain restricted.
 
 ---
 
@@ -98,15 +98,26 @@ If MySQL is not configured, database-backed editors will show a status message i
 
 ---
 
-## Landscape & dungeon workflow (short)
+## Generate a landscape and towns
 
-1. Open the right editor from **Editors**.
-2. Use the **viewport** and **tool panels** (layers, objects, history, etc.). Undo/redo are under **Edit** and apply to the active editor where supported.
-3. **File → Export Dats…** when you are ready to write client files.
+1. Open **Landscape Editor → Generate…**. Choose an area on the map. Try a small selection first. Enter a seed and keep it with the settings to reproduce a preview on the same DAT set.
+2. Choose **Temperate**, **Desert**, **Wetlands**, **Alpine** or **Volcanic**. Expand **Customize terrain by height and moisture** to set the nine terrain choices. For a coastal marsh, start with Wetlands, adjust the low, wet terrain and lower the biome scale for smaller patches. To keep the nine terrain choices, moisture and scale, enter a name and click **Save as new biome**. Reuse it from **Starting palette** in this project, even with another seed or area.
+3. Choose the number of settlements, size and minimum spacing in landblocks. Set spacing to 0 for automatic spacing. Enable buildings and roads as needed.
+4. Select **Preview**. Gold markers show actual sites and pale lines show roads. If fewer sites fit, try closer spacing or a flatter, drier area. Check building counts before you apply.
+5. **Apply** replaces base terrain within the selection and preserves the outer seam, terrain layers and dungeons. Existing objects are kept by default. The replacement checkbox applies only to blocks receiving town objects. Inspect the height of existing objects after changing the ground.
 
-**Landscape-only menu:** **Landscape** appears when the landscape editor is active (performance overlay, clear cache, fresh start, import heightmap).
+## Build a dungeon
 
-**Navigation:** **Navigate → Go to Landblock…** jumps the landscape camera (shortcut shown in the menu).
+Click **New** to start with an empty landblock. Pick a piece on the left to place the first room, then select a doorway and add another piece. **Show pieces** reopens the panel and clears search, Favorites and Fits. You can also select **Blueprints** or **Generate** directly from the empty dungeon.
+
+On the first visit, the editor prepares a short list of starter rooms while it scans the project for reusable layouts and matching doorways. You can browse named blueprints and place starters during the scan. **Generate** waits for the connections to finish loading. If a search or an open doorway has no matches, choose **Show all pieces**. The catalog is cached separately for each DAT source.
+
+1. Open **Dungeon Editor → Build → Browse blueprints…**. Search by name or hexadecimal landblock, such as `01D9`. Check the floor plan, decide whether to include static objects and choose an empty destination.
+2. For a generated dungeon choose **Build → Generate…**. **Automatic** can select a matching blueprint, **New layout** joins room pieces and **Blueprint only** requires a matching source layout. Review the seed, floor plan and open doors. **Try another seed** changes the preview.
+3. To reuse part of a dungeon, select connected rooms and choose **Build → Save selected rooms as a piece**. Use **Rebuild room catalog** after changing the source catalog.
+4. Check any unconnected doors. **Cap all open doorways** can add dead ends. Run **Validate** and **Compute visibility** before exporting. A copied layout does not create a server-side entrance or populate encounters.
+
+Use **File → Export DATs** to create the edited client files. See [the DAT audit](DAT_AUDIT.md) for verified examples and limitations.
 
 ---
 
@@ -116,7 +127,9 @@ Use this when you need a **focused 3D look** at one asset, not full world editin
 
 1. Switch to **Editors → Object Debug**.
 2. Enter a **Setup** (`0x02…`) or **GfxObj** (`0x01…`) ID (hex like `0x02000001`) and click **Load**, or pick from the filtered lists.
-3. **Export .obj** / **Import .obj** — round-trip a mesh for experimentation. For import, set **Surface DID** to a valid portal surface texture if prompted (reuses retail materials).
+3. Use **Export .obj** or **Import .obj**. Choose the up axis, check **Convert V** if the texture needs a vertical flip and choose whether the object needs collision. ACME stages new records in the project.
+4. When moving between eras, enter a valid `0x08…` **Fallback Surface DID** from the destination and enable **Use fallback for missing surfaces**. Matching materials are retained. Review the result for substitutions.
+5. Large static imports can be divided into mesh parts under a single Setup. Use the resulting Setup ID for placement. This does not add an animation rig. For an animated creature, use Monster Builder.
 
 ---
 
@@ -148,9 +161,39 @@ For **creature appearance**: which surface texture IDs each body part uses, opti
 
 ### Replacing a RenderSurface by ID
 
-If you need to swap the **bitmap** behind an existing **RenderSurface** ID (for example a creature texture), use the **Replace RenderSurface** flow in this editor when available. The app only accepts replacements that match the expected **uncompressed A8R8G8B8**-style format for that slot; **DXT** or mismatched sizes are **rejected** with an error instead of corrupting the DAT.
+Use **Replace RenderSurface** to change the bitmap at an existing ID. ACME resizes to the target dimensions and converts the pixels for the destination format. Supported uncompressed EOR targets include A8R8G8B8, X8R8G8B8, R8G8B8, R5G6B5 and A8. JPEG replacements are lossy. DM uses its own pixel layout.
 
-Custom terrain/dungeon imports use the same safety rules on export.
+Check for shared terrain textures. Several names can refer to the same image, so one replacement can affect all of them. For a compressed DXT or indexed target that rejects direct replacement, import a new supported surface and reassign it.
+
+---
+
+## Monster Builder
+
+Use **Monster Builder** to adapt an OBJ model to a creature's existing moving parts. Choose a donor with a similar body shape. For example, Carenzi (`0x02000A95`) has a suitable rig for a dog-shaped model.
+
+1. Open Monster Builder, enter a donor Setup ID, and **Load** it.
+2. Keep the OBJ, its MTL file and color textures together. Choose the source model's up axis and select **Import OBJ as whole monster**. To change just one part, select it on the left and choose **Replace selected part from OBJ**.
+3. Check the assembled shape, texture placement, dimensions and part assignments.
+4. Choose **Review Publish**, resolve any export errors, then **Confirm Publish** to save the model in the project.
+5. Use **File → Export DATs**. A supported DM project writes the native model and textures to the exported `portal.dat`.
+
+To save the edited creature for another modeling program, use **Export assembled OBJ**, or **Export part OBJ** for the selected part. ACME writes the OBJ, a companion MTL and PNGs for the materials it uses. Keep those files together. Existing companion files are preserved by choosing new names when necessary. ACME recognizes standard OBJ texture coordinates on reimport and converts the texture orientation once. For older geometry-only exports, recover any missing material files or textures from the original project.
+
+### Animate an existing creature rig in Blender
+
+After loading the donor Setup, open the animation section and enter the MotionTable ID. Choose **Find clips in this table**, select the donor clip and choose **Export animation package for Blender**. The package contains the real rigid body-part meshes, materials, native animation frames, root motion, hook metadata, and two Blender scripts. In Blender's Scripting workspace run `acme_blender_import.py`, edit/keyframe the `AC_PART_##` objects, then run `acme_blender_export.py`. Keep every `AC_PART_##` directly parented to `AC_ROOT_MOTION`, do not rename/delete parts, and do not animate scale; native AC Animation records store translation and quaternion rotation for one transform per Setup part. You may change the timeline length.
+
+Back in Monster Builder choose free new `0x03...` and `0x09...` IDs and import `acme_animation_out.json`. The first import creates a **new Animation** and a **cloned MotionTable** whose references to the donor clip point at the new Animation, so the retail/donor records are not overwritten. ACME also points the working Setup at that custom MotionTable. For later clips, keep the custom `0x09...` as both the source and destination MotionTable; ACME safely updates project-only tables in place while continuing to reject source-DAT IDs. An explicit creature/weenie MotionTable DID must also point at the custom table when one is authored. Changing the frame count retimes animation hooks and referenced clip ranges proportionally. Blender timeline markers are informational. MotionTable playback rates, velocity and omega also remain donor-authored unless edited separately.
+
+**Fit sampled poses to donor timing** accepts JSON from another program. Provide one transform per part in the donor Setup order, with XYZ translation and XYZW quaternion rotation. This example shows one frame of a one-part pose.
+
+```json
+{"frames":[{"parts":[{"origin":[0,0,0],"orientation":[0,0,0,1]}]}]}
+```
+
+The importer fits the samples to the donor clip and retains the donor timing and root motion. Convert skinned rigs to rigid part transforms first.
+
+The preview shows the resting pose. Review automatic part assignments and check walking, attacks and collision in the game with the donor's animations.
 
 ---
 
@@ -164,7 +207,7 @@ These editors read and write structures inside the **DAT** files (and related ta
 
 ## Exporting DAT files
 
-Export is only available for **retail** DAT projects. Legacy pre-ToD projects are intentionally view-only.
+Export is available for retail and legacy pre-ToD projects. Legacy export writes `cell.dat` and `portal.dat`. Supported DM directories accept new and resized cells and model records. Earlier layouts have additional restrictions. Keep the output separate from the project base. ACME stages the output, checks the written data and rolls back file replacements if publication fails.
 
 1. **File → Export Dats…**
 2. Choose an **export directory** (often a staging copy of your client `dat` folder).

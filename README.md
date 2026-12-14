@@ -1,6 +1,6 @@
 # ACME WorldBuilder
 
-ACME WorldBuilder is a desktop editor for Asheron's Call client data. Paint terrain, build dungeons, edit spells and weenies, then export updated `client_*.dat` files.
+ACME WorldBuilder is a desktop editor for Asheron's Call client data. Paint terrain, build dungeons, edit spells and weenies, then export updated EOR or Dark Majesty archives.
 
 This is an ACME project, licensed under the [MIT License](LICENSE).
 
@@ -9,7 +9,7 @@ Source and releases: https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuild
 ## What it does
 
 - **Retail DAT projects**: full editor workflow with export to `client_cell_1.dat`, `client_portal.dat`, `client_highres.dat`, and `client_local_English.dat`.
-- **Legacy pre-ToD DAT projects**: read-only viewing of older `cell.dat` / `portal.dat` layouts, with an optional conversion path to retail-format client DATs.
+- **Dark Majesty** projects can export supported changes directly to `cell.dat` and `portal.dat`. Record support depends on the archive layout. DM-to-retail conversion is a separate workflow.
 
 ## Editors
 
@@ -36,7 +36,7 @@ Projects live under `Documents/ACME WorldBuilder/Projects` by default. Creating 
 
 ## Documentation
 
-See [docs/USER_GUIDE.md](docs/USER_GUIDE.md) for install, editors, export, and backup notes.
+See the [user guide](docs/USER_GUIDE.md) for editing and export steps. The [DAT audit](docs/DAT_AUDIT.md) lists verified cases, known limits and reproduction steps.
 
 ## Building from source
 
