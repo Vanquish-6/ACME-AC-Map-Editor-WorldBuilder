@@ -41,18 +41,12 @@ public static class LegacyDatPortalOverlayRedeploy {
         File.Copy(retailPortalPath, exportPortalPath, overwrite: true);
         DatExportFixer.PatchFreeBlocksBeforeExport(exportPortalPath);
 
-        using var seed = new DefaultDatReaderWriter(
-            retailSeedDirectory,
-            DatAccessType.Read,
-            FileCachingStrategy.Never,
-            IndexCachingStrategy.OnDemand);
         using var output = new DefaultDatReaderWriter(
             exportDirectory,
             DatAccessType.ReadWrite,
             FileCachingStrategy.Never,
             IndexCachingStrategy.OnDemand);
 
-        var seedPortal = seed;
         var outputPortal = output.Portal();
         int written = 0;
         int processed = 0;
@@ -68,9 +62,9 @@ public static class LegacyDatPortalOverlayRedeploy {
                 continue;
             }
 
-            if (outputPortal.TryWriteFileBytes(id, snapshot.Bytes, snapshot.Bytes.Length, snapshot.Template)) {
-                written++;
-            }
+            if (!outputPortal.TryWriteFileBytes(id, snapshot.Bytes, snapshot.Bytes.Length, snapshot.Template))
+                throw new IOException($"Could not redeploy converted portal record 0x{id:X8}.");
+            written++;
         }
 
         output.Dispose();
@@ -117,12 +111,8 @@ public static class LegacyDatPortalOverlayRedeploy {
                 continue;
             }
 
-            if (!exportPortal.Catalog().Tree.TryGetFile(file.Id, out DatBTreeFile template)) {
-                continue;
-            }
-
             if (!exportPortal.TryGetFileBytes(file.Id, out byte[]? exportBytes, false) || exportBytes == null) {
-                continue;
+                throw new InvalidDataException($"Cannot snapshot converted portal record 0x{file.Id:X8}.");
             }
 
             bool hasRetailPayload = retailPortal.TryGetFileBytes(file.Id, out byte[]? retailBytes, false)
@@ -141,7 +131,7 @@ public static class LegacyDatPortalOverlayRedeploy {
                 continue;
             }
 
-            overlay[file.Id] = new PortalOverlaySnapshotEntry(exportBytes, template);
+            overlay[file.Id] = new PortalOverlaySnapshotEntry(exportBytes, file);
         }
 
         return overlay;

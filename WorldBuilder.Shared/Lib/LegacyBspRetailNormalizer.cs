@@ -9,7 +9,7 @@ namespace WorldBuilder.Shared.Lib;
 /// </summary>
 internal static class LegacyBspRetailNormalizer {
     /// <summary>
-    /// Replaces drawing BSP with a single retail BPOL root. Only used when legacy DM trees are
+    /// Replaces drawing BSP with a retail PORT or BPOL root. Only used when legacy DM trees are
     /// missing or lack portal refs; do not call after a successful <see cref="LegacyBspReader"/> decode.
     /// </summary>
     internal static void RebuildRetailDrawingBsp(CellStruct cellStruct) {
@@ -25,6 +25,8 @@ internal static class LegacyBspRetailNormalizer {
                 verts,
                 BspGenerator.BuildPortalRefs(cellStruct, drawPolys)),
         };
+        // Native packing consumes the serialized tail, not the preview tree.
+        cellStruct.DrawingTailBytes = LegacyDatDecoders.EncodeCellDrawingTail(cellStruct.DrawingBSP.Root!);
     }
 
     /// <summary>
@@ -69,7 +71,7 @@ internal static class LegacyBspRetailNormalizer {
     }
 
     /// <summary>
-    /// True when the drawing BSP already carries serializable portal linkage for every listed portal poly.
+    /// True when portal polygons are covered by a native table or serializable drawing tree.
     /// </summary>
     internal static bool HasAdequateDrawingPortalCoverage(CellStruct cellStruct) {
         if (cellStruct.Portals is not { Count: > 0 }) {
@@ -77,11 +79,26 @@ internal static class LegacyBspRetailNormalizer {
         }
 
         if (cellStruct.DrawingBSP?.Root == null) {
-            return false;
+            // Both eras contain cells made entirely of portal polygons
+            // (0x0D00006B and 0x0D00027F) whose drawing flag is explicitly zero.
+            return cellStruct.DrawingTailBytes is [0, 0, 0, 0]
+                && cellStruct.Polygons.Keys.ToHashSet().SetEquals(cellStruct.Portals);
         }
 
-        return CountSerializableDrawingPortalRefs(cellStruct.DrawingBSP.Root) >= cellStruct.Portals.Count;
+        var root = cellStruct.DrawingBSP.Root;
+        if (CountSerializableDrawingPortalRefs(root) >= cellStruct.Portals.Count) return true;
+
+        // Native environments can carry all portal polygon IDs in the outer
+        // CellStruct table and none on the drawing tree. Do not replace such a
+        // tree with a synthetic PORT node, losing its original split planes.
+        return cellStruct.DrawingTailBytes.Length > 4
+            && !HasEmbeddedPortals(root)
+            && cellStruct.Portals.All(cellStruct.Polygons.ContainsKey);
     }
+
+    static bool HasEmbeddedPortals(DrawingBSPNode? node) =>
+        node != null && (node.Type == BSPNodeType.Portal || node.Portals is { Count: > 0 }
+            || HasEmbeddedPortals(node.PosNode) || HasEmbeddedPortals(node.NegNode));
 
     /// <summary>
     /// Ensures retail drawing BSP portal refs exist after pack/unpack or CellStruct.Portal merges.
@@ -149,6 +166,7 @@ internal static class LegacyBspRetailNormalizer {
 
     internal static bool TryVerifyEnvironmentPackable(Acme.Dat.Environment environment) {
         try {
+            if (environment.Cells.Values.Any(cell => !HasAdequateDrawingPortalCoverage(cell))) return false;
             var bytes = DatNativeRecords.Pack(environment);
             var copy = DatNativeRecords.Unpack<Acme.Dat.Environment>(bytes);
             return RoundTripPreservesDrawingPortalCoverage(environment, copy);
@@ -193,7 +211,7 @@ internal static class LegacyBspRetailNormalizer {
     }
 
     private static CellBSPNode NormalizeCell(CellBSPNode node) {
-        if (node.Type == BSPNodeType.Leaf) {
+        if (node.Type is BSPNodeType.Leaf or BSPNodeType.BPFL) {
             return node;
         }
 
@@ -299,13 +317,14 @@ internal static class LegacyBspRetailNormalizer {
 
                 break;
             case BSPNodeType.BpIN:
-            case BSPNodeType.BPnN:
             case BSPNodeType.BpnN:
                 if (negNode != null) {
                     negNode = normalize(negNode);
                 }
 
                 break;
+            // BPnN and BPIN both store two subtrees. Leaving the positive
+            // child unvisited normalizes another level on each export.
             default:
                 if (posNode != null) {
                     posNode = normalize(posNode);

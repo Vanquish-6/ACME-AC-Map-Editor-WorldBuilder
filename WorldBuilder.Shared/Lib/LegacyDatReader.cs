@@ -10,7 +10,9 @@ namespace WorldBuilder.Shared.Lib {
         DarkMajesty = 2,
     }
 
-    internal readonly record struct LegacyDatFileEntry(uint Id, uint Offset, uint Size);
+    internal readonly record struct LegacyDatFileEntry(uint Id, uint Offset, uint Size,
+        ushort Flags = 0, ushort Version = 0, uint Date = 0, int Iteration = 0,
+        uint HeaderPosition = 0, uint DatePosition = 0);
 
     internal sealed class LegacyDatDatabase : IDisposable {
         private const uint TodHeaderOffset = 0x140;
@@ -26,8 +28,25 @@ namespace WorldBuilder.Shared.Lib {
         public uint BlockSize { get; }
         public uint RootOffset { get; }
         public IEnumerable<uint> FileIds => _entries.Keys;
+        internal IReadOnlyDictionary<uint, LegacyDatFileEntry> Snapshot(Dictionary<uint, DatRecordTemplate>? pending) {
+            if (pending != null) {
+                foreach (var (id, row) in _entries) {
+                    if (!pending.TryGetValue(id, out var t)) continue;
+                    _entries[id] = row with { Version = t.Version, Flags = t.Flags ?? row.Flags, Date = t.Date ?? row.Date };
+                }
+            }
+            return _entries;
+        }
 
-        public LegacyDatDatabase(string filePath, bool isCellDatabase, bool writable = false) {
+        public LegacyDatDatabase(string filePath, bool isCellDatabase, bool writable = false)
+            : this(filePath, isCellDatabase, writable, false, null) { }
+
+        // Called under the owning native reader's lock. A lookup visits one
+        // root-to-leaf path, an enumeration takes a single directory snapshot.
+        internal static LegacyDatDatabase OpenRetailCatalog(string path, bool isCell, uint? id, bool patch = false) =>
+            new(path, isCell, patch, true, id);
+
+        private LegacyDatDatabase(string filePath, bool isCellDatabase, bool writable, bool retailCatalog, uint? id) {
             if (!File.Exists(filePath)) {
                 throw new FileNotFoundException($"Legacy DAT file not found: {filePath}", filePath);
             }
@@ -38,31 +57,35 @@ namespace WorldBuilder.Shared.Lib {
                 filePath,
                 FileMode.Open,
                 writable ? FileAccess.ReadWrite : FileAccess.Read,
-                FileShare.ReadWrite);
+                writable && !retailCatalog ? FileShare.Read : FileShare.ReadWrite);
 
-            using var reader = new BinaryReader(_stream, System.Text.Encoding.Default, leaveOpen: true);
-            if (TryReadTodHeader(reader, out var todBlockSize, out var todRoot)) {
-                Version = LegacyDatVersion.Tod;
-                BlockSize = todBlockSize;
-                RootOffset = todRoot;
-                Iteration = 0;
-            }
-            else if (TryReadAcdmHeader(reader, out var dmBlockSize, out var dmRoot, out var dmIteration)) {
-                Version = LegacyDatVersion.DarkMajesty;
-                BlockSize = dmBlockSize;
-                RootOffset = dmRoot;
-                Iteration = dmIteration;
-            }
-            else {
-                throw new InvalidDataException($"Unsupported DAT header in '{filePath}'.");
-            }
+            try {
+                using var reader = new BinaryReader(_stream, System.Text.Encoding.Default, leaveOpen: true);
+                if (TryReadTodHeader(reader, out var todBlockSize, out var todRoot)) {
+                    Version = LegacyDatVersion.Tod;
+                    BlockSize = todBlockSize;
+                    RootOffset = todRoot;
+                    Iteration = 0;
+                }
+                else if (!retailCatalog && TryReadAcdmHeader(reader, out var dmBlockSize, out var dmRoot, out var dmIteration)) {
+                    Version = LegacyDatVersion.DarkMajesty;
+                    BlockSize = dmBlockSize;
+                    RootOffset = dmRoot;
+                    Iteration = dmIteration;
+                }
+                else {
+                    throw new InvalidDataException($"Unsupported DAT header in '{filePath}'.");
+                }
 
-            if (BlockSize == 0 || RootOffset == 0) {
-                throw new InvalidDataException($"Invalid DAT metadata in '{filePath}'.");
+                if (BlockSize <= 4 || BlockSize > int.MaxValue || RootOffset == 0) {
+                    throw new InvalidDataException($"Invalid DAT metadata in '{filePath}'.");
+                }
+                ReadDirectory(RootOffset, new HashSet<uint>(), onlyId: id);
             }
-
-            var visited = new HashSet<uint>();
-            ReadDirectory(RootOffset, visited);
+            catch {
+                _stream.Dispose();
+                throw;
+            }
         }
 
         public bool TryReadFileBytes(uint id, [MaybeNullWhen(false)] out byte[] bytes) {
@@ -75,6 +98,34 @@ namespace WorldBuilder.Shared.Lib {
                 bytes = ReadEntryBytes(entry.Offset, entry.Size);
                 return true;
             }
+        }
+
+        internal void ApplyRetailTemplates(IReadOnlyDictionary<uint, DatRecordTemplate> templates) {
+            if (Version != LegacyDatVersion.Tod || !_stream.CanWrite)
+                throw new InvalidOperationException("A writable retail catalog is required.");
+            foreach (uint id in templates.Keys) {
+                if (!_entries.ContainsKey(id))
+                    throw new InvalidDataException($"Missing retail catalog entry 0x{id:X8} in '{FilePath}'.");
+            }
+            // Native writes own iteration and storage. Only update the fields that
+            // the native ABI cannot set, after resolving the final B-tree positions.
+            Span<byte> word = stackalloc byte[4];
+            foreach (var (id, template) in templates) {
+                var row = _entries[id];
+                ushort flags = template.Flags ?? row.Flags;
+                if (row.Version != template.Version || row.Flags != flags) {
+                    BinaryPrimitives.WriteUInt16LittleEndian(word, flags);
+                    BinaryPrimitives.WriteUInt16LittleEndian(word[2..], template.Version);
+                    _stream.Position = row.HeaderPosition;
+                    _stream.Write(word);
+                }
+                if (template.Date is uint date && date != row.Date) {
+                    BinaryPrimitives.WriteUInt32LittleEndian(word, date);
+                    _stream.Position = row.DatePosition;
+                    _stream.Write(word);
+                }
+            }
+            _stream.Flush();
         }
 
         /// <summary>
@@ -132,14 +183,16 @@ namespace WorldBuilder.Shared.Lib {
             return true;
         }
 
-        private void ReadDirectory(uint sectorOffset, HashSet<uint> visited) {
+        private void ReadDirectory(uint sectorOffset, HashSet<uint> visited, int depth = 0, uint? onlyId = null) {
+            if (depth > 32) throw new InvalidDataException("Excessive legacy directory depth.");
             if (sectorOffset == 0 || sectorOffset == 0xCDCDCDCD || !visited.Add(sectorOffset)) {
                 return;
             }
 
             byte[] headerBytes;
+            List<uint>? sectors = Version == LegacyDatVersion.Tod && _stream.CanWrite ? new() : null;
             lock (_streamLock) {
-                headerBytes = ReadEntryBytes(sectorOffset, GetDirectoryObjectSize());
+                headerBytes = ReadEntryBytes(sectorOffset, GetDirectoryObjectSize(), sectors);
             }
 
             using var ms = new MemoryStream(headerBytes, writable: false);
@@ -152,19 +205,28 @@ namespace WorldBuilder.Shared.Lib {
             }
 
             uint entryCount = reader.ReadUInt32();
-            var entries = new List<LegacyDatFileEntry>((int)entryCount);
+            if (entryCount >= branchSize)
+                throw new InvalidDataException($"Invalid legacy directory entry count {entryCount} at 0x{sectorOffset:X8}.");
             for (int i = 0; i < entryCount; i++) {
-                entries.Add(ReadFileEntry(reader));
+                var entry = ReadFileEntry(reader, sectors);
+                if (onlyId is uint target) {
+                    if (target > entry.Id) continue;
+                    if (target == entry.Id) _entries[entry.Id] = entry;
+                    else if (branches[0] != 0) ReadDirectory(branches[i], visited, depth + 1, target);
+                    return;
+                }
+                _entries[entry.Id] = entry;
             }
 
-            foreach (var entry in entries) {
-                _entries[entry.Id] = entry;
+            if (onlyId.HasValue) {
+                if (branches[0] != 0) ReadDirectory(branches[entryCount], visited, depth + 1, onlyId);
+                return;
             }
 
             if (Version == LegacyDatVersion.DarkMajesty && Iteration <= 8) {
                 for (int i = 0; i < branches.Length; i++) {
                     if (branches[i] != 0 && branches[i] != sectorOffset && branches[i] != 0xCDCDCDCD) {
-                        ReadDirectory(branches[i], visited);
+                        ReadDirectory(branches[i], visited, depth + 1);
                     }
                 }
                 return;
@@ -176,20 +238,31 @@ namespace WorldBuilder.Shared.Lib {
 
             for (int i = 0; i < entryCount + 1 && i < branches.Length; i++) {
                 if (branches[i] != 0) {
-                    ReadDirectory(branches[i], visited);
+                    ReadDirectory(branches[i], visited, depth + 1);
                 }
             }
         }
 
-        private LegacyDatFileEntry ReadFileEntry(BinaryReader reader) {
+        private LegacyDatFileEntry ReadFileEntry(BinaryReader reader, List<uint>? sectors) {
             if (Version == LegacyDatVersion.Tod) {
-                _ = reader.ReadUInt32();
+                uint start = (uint)reader.BaseStream.Position;
+                ushort flags = reader.ReadUInt16();
+                ushort version = reader.ReadUInt16();
                 uint id = reader.ReadUInt32();
                 uint offset = reader.ReadUInt32();
                 uint size = reader.ReadUInt32();
-                _ = reader.ReadUInt32();
-                _ = reader.ReadUInt32();
-                return new LegacyDatFileEntry(id, offset, size);
+                uint date = reader.ReadUInt32();
+                int iteration = reader.ReadInt32();
+                return new LegacyDatFileEntry(id, offset, size, flags, version, date, iteration,
+                    PhysicalPosition(start), PhysicalPosition(start + 16));
+
+                // Cell directory rows can straddle non-contiguous sectors.
+                uint PhysicalPosition(uint position) {
+                    if (sectors == null) return 0;
+                    uint payload = BlockSize - 4;
+                    if (payload % 4 != 0) throw new InvalidDataException("Misaligned retail catalog.");
+                    return checked(sectors[(int)(position / payload)] + 4 + position % payload);
+                }
             }
 
             uint dmId = reader.ReadUInt32();
@@ -200,7 +273,15 @@ namespace WorldBuilder.Shared.Lib {
 
         private uint GetDirectoryObjectSize() {
             if (Version == LegacyDatVersion.DarkMajesty && Iteration <= 8) {
-                return 0x400;
+                // Only the 37 branches, count and 36 entries belong to the
+                // directory. Reading a whole sector ignores the link prefix.
+                return (sizeof(uint) * 37) + sizeof(uint) + (12 * 36);
+            }
+
+            if (Version == LegacyDatVersion.DarkMajesty) {
+                // DM admin 1.0.68 BTree nodes contain 62 branches and 61 12-byte
+                // entries (0x3D8), not the retail 24-byte entry layout below.
+                return (sizeof(uint) * 62) + sizeof(uint) + (12 * 61);
             }
 
             uint branchSize = (uint)GetBranchSize();
@@ -216,69 +297,55 @@ namespace WorldBuilder.Shared.Lib {
             return 0x3E;
         }
 
-        private byte[] ReadEntryBytes(uint offset, uint size) {
+        private byte[] ReadEntryBytes(uint offset, uint size, List<uint>? sectors = null) {
+            if (size > int.MaxValue || size > _stream.Length)
+                throw new InvalidDataException($"Invalid record size {size} at 0x{offset:X8}.");
             byte[] buffer = new byte[size];
-            _stream.Seek(offset, SeekOrigin.Begin);
-
-            uint nextOffset = ReadNextSectorOffset(_stream);
             int written = 0;
-            uint remaining = size;
-
-            while (remaining > 0) {
-                if (nextOffset == 0) {
-                    int finalCount = (int)remaining;
-                    _stream.ReadExactly(buffer.AsSpan(written, finalCount));
-                    break;
-                }
-
-                int chunkSize = (int)Math.Min(BlockSize - 4, remaining);
+            HashSet<uint>? visited = size > BlockSize - 4 ? new() : null;
+            while (written < buffer.Length) {
+                int chunkSize = Math.Min((int)BlockSize - 4, buffer.Length - written);
+                sectors?.Add(offset);
+                offset = ReadLink(offset, chunkSize, visited);
                 _stream.ReadExactly(buffer.AsSpan(written, chunkSize));
                 written += chunkSize;
-                remaining -= (uint)chunkSize;
-
-                if (remaining == 0) {
-                    break;
-                }
-
-                _stream.Seek(nextOffset, SeekOrigin.Begin);
-                nextOffset = ReadNextSectorOffset(_stream);
             }
 
             return buffer;
         }
 
         private void WriteEntryBytes(uint offset, ReadOnlySpan<byte> data) {
-            _stream.Seek(offset, SeekOrigin.Begin);
-            uint nextOffset = ReadNextSectorOffset(_stream);
+            // Validate the entire chain before writing a byte. A missing next
+            // link never means the remainder can spill into the adjacent sector.
+            var sectors = new List<uint>();
+            var visited = new HashSet<uint>();
+            int payload = (int)BlockSize - 4;
+            for (int remaining = data.Length; remaining > 0; remaining -= payload) {
+                sectors.Add(offset);
+                offset = ReadLink(offset, Math.Min(payload, remaining), visited);
+            }
+            if (data.Length > 0 && offset != 0)
+                throw new InvalidDataException("Record chain does not terminate at its declared length.");
             int written = 0;
-            uint remaining = (uint)data.Length;
-
-            while (remaining > 0) {
-                if (nextOffset == 0) {
-                    _stream.Write(data.Slice(written, (int)remaining));
-                    break;
-                }
-
-                int chunkSize = (int)Math.Min(BlockSize - 4, remaining);
+            foreach (uint sector in sectors) {
+                _stream.Position = (long)sector + 4;
+                int chunkSize = Math.Min(payload, data.Length - written);
                 _stream.Write(data.Slice(written, chunkSize));
                 written += chunkSize;
-                remaining -= (uint)chunkSize;
-
-                if (remaining == 0) {
-                    break;
-                }
-
-                _stream.Seek(nextOffset, SeekOrigin.Begin);
-                nextOffset = ReadNextSectorOffset(_stream);
             }
 
             _stream.Flush();
         }
 
-        private static uint ReadNextSectorOffset(Stream stream) {
+        private uint ReadLink(uint offset, int chunkSize, HashSet<uint>? visited) {
+            if (offset < 0x400 || offset % BlockSize != 0 || (long)offset + 4 + chunkSize > _stream.Length
+                || (visited != null && !visited.Add(offset))) {
+                throw new InvalidDataException($"Invalid, truncated or cyclic sector chain at 0x{offset:X8}.");
+            }
             Span<byte> nextOffsetBytes = stackalloc byte[4];
-            stream.ReadExactly(nextOffsetBytes);
-            return BitConverter.ToUInt32(nextOffsetBytes);
+            _stream.Position = offset;
+            _stream.ReadExactly(nextOffsetBytes);
+            return BinaryPrimitives.ReadUInt32LittleEndian(nextOffsetBytes);
         }
 
         public void Dispose() {
@@ -376,15 +443,16 @@ namespace WorldBuilder.Shared.Lib {
         }
 
         public static bool TryDecodeRegion(byte[] bytes, LegacyDatVersion version, uint fallbackTerrainTextureId, [MaybeNullWhen(false)] out Region region) {
+            if (version == LegacyDatVersion.DarkMajesty) {
+                if (LegacyRegionReader.TryRead(bytes, out region, out var handled) && region != null) return true;
+                if (handled) return false;
+            }
             if (TryDecode(bytes, out region) && region != null) {
                 return true;
             }
 
-            if (version == LegacyDatVersion.DarkMajesty) {
-                region = CreateFallbackRegion(0x13000000, fallbackTerrainTextureId);
-                return true;
-            }
-
+            // A synthetic region is useful to the editor, but cannot count
+            // as a successful decode in the conversion audit.
             region = null;
             return false;
         }
@@ -734,11 +802,20 @@ namespace WorldBuilder.Shared.Lib {
             return stream.ToArray();
         }
 
+        internal static byte[] EncodeCellDrawingTail(DrawingBSPNode root) {
+            using var stream = new MemoryStream();
+            using var writer = new BinaryWriter(stream);
+            writer.Write(1u); // CellStruct has_drawing
+            WriteDrawingNode(writer, root, Vector3.Zero, 0.01f, alignEnd: false);
+            return stream.ToArray();
+        }
+
         private static void WriteDrawingNode(
             BinaryWriter writer,
             DrawingBSPNode node,
             Vector3 fallbackCenter,
-            float fallbackRadius) {
+            float fallbackRadius,
+            bool alignEnd = true) {
             writer.Write((uint)node.Type);
             if (node.Type == BSPNodeType.Leaf) {
                 writer.Write(node.LeafIndex);
@@ -752,7 +829,7 @@ namespace WorldBuilder.Shared.Lib {
                 WriteDrawingNode(writer, node.NegNode ?? EmptyDrawingLeaf(), fallbackCenter, fallbackRadius);
                 WriteSphere(writer, node.BoundingSphere, fallbackCenter, fallbackRadius);
                 WriteDrawingLists(writer, node);
-                Align(writer);
+                if (alignEnd) Align(writer);
                 return;
             }
 
@@ -831,8 +908,20 @@ namespace WorldBuilder.Shared.Lib {
             }
         }
 
-        public static bool TryDecodeEnvironment(byte[] bytes, LegacyDatVersion version, [MaybeNullWhen(false)] out Acme.Dat.Environment environment) =>
-            TryDecode(bytes, out environment);
+        public static bool TryDecodeEnvironment(byte[] bytes, LegacyDatVersion version, [MaybeNullWhen(false)] out Acme.Dat.Environment environment) {
+            if (!TryDecode(bytes, out environment)) return false;
+            if (version == LegacyDatVersion.DarkMajesty) {
+                foreach (var cell in environment.Cells.Values) {
+                    if (cell.Polygons.Count == 0) continue;
+                    if (cell.PhysicsPolygons.Count == 0)
+                        cell.PhysicsPolygons = new Dictionary<ushort, Polygon>(cell.Polygons);
+                    if (cell.DrawingBSP?.Root == null && cell.DrawingTailBytes is [0, 0, 0, 0]
+                        && cell.Portals.Count > 0)
+                        LegacyBspRetailNormalizer.RebuildRetailDrawingBsp(cell);
+                }
+            }
+            return true;
+        }
 
         public static bool TryDecodeSurface(byte[] bytes, LegacyDatVersion version, [MaybeNullWhen(false)] out Surface surface) =>
             TryDecodeLegacySurface(bytes, out surface) || TryDecode(bytes, out surface);
@@ -911,8 +1000,25 @@ namespace WorldBuilder.Shared.Lib {
         public static bool TryDecodeLandBlockInfo(byte[] bytes, LegacyDatVersion version, [MaybeNullWhen(false)] out LandBlockInfo landBlockInfo) =>
             TryDecode(bytes, out landBlockInfo);
 
-        public static bool TryDecodeEnvCell(byte[] bytes, LegacyDatVersion version, int iteration, [MaybeNullWhen(false)] out EnvCell envCell) =>
-            TryDecode(bytes, out envCell) || TryDecodeLegacyEnvCell(bytes, out envCell);
+        public static bool TryDecodeEnvCell(byte[] bytes, LegacyDatVersion version, int iteration, [MaybeNullWhen(false)] out EnvCell envCell) {
+            // A retail decoder can accept the first few bytes of a DM cell,
+            // misreading flags as the ID and the surface list as geometry.
+            if (version == LegacyDatVersion.DarkMajesty && bytes.Length >= 8
+                && (BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(4)) & 0xFFFF) >= 0x100)
+                return TryDecodeLegacyEnvCell(bytes, out envCell);
+            return TryDecode(bytes, out envCell);
+        }
+
+        public static bool TryDecodeCellById(uint id, byte[] bytes, [MaybeNullWhen(false)] out EnvCell cell) {
+            cell = null;
+            if (bytes.Length < 8 || (id & 0xFFFF) is < 0x0100 or > 0xFFFD) return false;
+            if (BinaryPrimitives.ReadUInt32LittleEndian(bytes.AsSpan(4)) == id)
+                return TryDecodeLegacyEnvCell(bytes, out cell);
+            // Some converted input folders contain retail payloads. Require a
+            // matching leading ID before attempting the ID-first grammar.
+            return BinaryPrimitives.ReadUInt32LittleEndian(bytes) == id
+                && TryDecode(bytes, out cell) && cell.Id == id;
+        }
 
         /// <summary>
         /// 2005 client <c>CEnvCell::UnPack</c>: flags, cell id, then counts. Retail records lead with the id twice.
@@ -928,7 +1034,7 @@ namespace WorldBuilder.Shared.Lib {
                 return false;
             }
 
-            if ((id & 0xFFFF) is 0xFFFF or 0xFFFE) {
+            if ((id & 0xFFFF) is < 0x0100 or > 0xFFFD) {
                 return false;
             }
 
@@ -1044,8 +1150,19 @@ namespace WorldBuilder.Shared.Lib {
         /// </summary>
         public static byte[] EncodeLegacyEnvCell(EnvCell cell) {
             ArgumentNullException.ThrowIfNull(cell);
-            if (cell.Surfaces.Count > byte.MaxValue || cell.CellPortals.Count > byte.MaxValue) {
-                throw new InvalidDataException($"EnvCell 0x{cell.Id:X8} has more surfaces or portals than a legacy record can store.");
+            if ((cell.Id & 0xFFFF) is < 0x0100 or > 0xFFFD) {
+                throw new InvalidDataException($"EnvCell 0x{cell.Id:X8} uses a reserved cell number.");
+            }
+            if (cell.Surfaces.Count > byte.MaxValue || cell.CellPortals.Count > byte.MaxValue || cell.VisibleCells.Count > ushort.MaxValue) {
+                throw new InvalidDataException($"EnvCell 0x{cell.Id:X8} has too many surfaces, portals or visible cells.");
+            }
+            if ((cell.EnvironmentId >> 16) is not (0 or 0x0D00)
+                || cell.Surfaces.Any(id => (id >> 16) is not (0 or 0x0800))) {
+                throw new InvalidDataException($"EnvCell 0x{cell.Id:X8} contains an environment or surface ID that cannot be stored in 16 bits.");
+            }
+            if (((cell.Flags & 2) == 0 && cell.StaticObjects.Count != 0)
+                || ((cell.Flags & 8) == 0 && cell.RestrictionObj != 0)) {
+                throw new InvalidDataException($"EnvCell 0x{cell.Id:X8} would discard static objects or a restriction due to its flags.");
             }
 
             using var stream = new MemoryStream();
@@ -1214,15 +1331,21 @@ namespace WorldBuilder.Shared.Lib {
             }
 
             byte[] payload = reader.ReadRemaining();
-            int pixelCount = width * height;
+            long imagePixels = (long)width * height;
+            if (imagePixels > int.MaxValue / 4) {
+                return false;
+            }
+            int pixelCount = (int)imagePixels;
             if (format == 2) {
-                if (payload.Length < 4) {
+                if (payload.Length < pixelCount + 4) {
                     return false;
                 }
 
-                int indexCount = payload.Length - 4;
-                var source = new byte[indexCount * 2];
-                for (int i = 0; i < indexCount; i++) {
+                // DM ImgTex::UnPack (0x00471100) reads width*height INDEX8 bytes,
+                // then the palette DID, then ALIGN_PTR. Trailing alignment bytes
+                // are not pixels and must not move the palette reference.
+                var source = new byte[pixelCount * 2];
+                for (int i = 0; i < pixelCount; i++) {
                     source[i * 2] = payload[i];
                 }
 
@@ -1232,7 +1355,7 @@ namespace WorldBuilder.Shared.Lib {
                     Height = height,
                     Format = (uint)PixelFormat.PFID_INDEX16,
                     SourceData = source,
-                    DefaultPaletteId = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(indexCount)),
+                    DefaultPaletteId = BinaryPrimitives.ReadUInt32LittleEndian(payload.AsSpan(pixelCount)),
                 };
             }
             else if (!TryExpandLegacyImage(format, payload, pixelCount, out PixelFormat pixelFormat, out byte[]? expanded)
@@ -1286,6 +1409,8 @@ namespace WorldBuilder.Shared.Lib {
                         return false;
                     }
 
+                    // Preserve the source mip chain for DM. The retail mapper
+                    // extracts the top image when writing a retail RenderSurface.
                     expanded = payload;
                     pixelFormat = PixelFormat.PFID_A8R8G8B8;
                     return true;
@@ -1312,7 +1437,7 @@ namespace WorldBuilder.Shared.Lib {
                         return false;
                     }
 
-                    expanded = payload;
+                    expanded = payload.Length == pixelCount * 3 ? payload : payload[..(pixelCount * 3)];
                     pixelFormat = PixelFormat.PFID_R8G8B8;
                     return true;
                 }
@@ -1336,7 +1461,7 @@ namespace WorldBuilder.Shared.Lib {
                         return false;
                     }
 
-                    expanded = payload;
+                    expanded = payload.Length == pixelCount ? payload : payload[..pixelCount];
                     pixelFormat = PixelFormat.PFID_A8;
                     return true;
                 }
@@ -1351,17 +1476,14 @@ namespace WorldBuilder.Shared.Lib {
             [MaybeNullWhen(false)] out RenderSurface renderSurface) {
             _ = version;
             renderSurface = null;
-            if (bytes.Length < 12) {
+            if (!LegacyDirectRenderSurface.TryParse(bytes, out uint id, out int width, out int height)
+                || id >> 24 != 0x06 || (long)width * height > Array.MaxLength / 4) {
                 return false;
             }
 
-            var reader = new DatBinReader(bytes);
-            uint id = reader.ReadUInt32();
-            int width = reader.ReadInt32();
-            int height = reader.ReadInt32();
-            byte[] rgb = reader.ReadRemaining();
-            var bgra = new byte[Math.Max(0, width) * Math.Max(0, height) * 4];
-            for (int i = 0, o = 0; i + 2 < rgb.Length && o + 3 < bgra.Length; i += 3, o += 4) {
+            var rgb = bytes.AsSpan(LegacyDirectRenderSurface.HeaderSize);
+            var bgra = new byte[width * height * 4];
+            for (int i = 0, o = 0; i < rgb.Length; i += 3, o += 4) {
                 bgra[o] = rgb[i + 2];
                 bgra[o + 1] = rgb[i + 1];
                 bgra[o + 2] = rgb[i];
@@ -1495,14 +1617,17 @@ namespace WorldBuilder.Shared.Lib {
         public bool TryGet<T>(uint id, [MaybeNullWhen(false)] out T file) where T : class, IDatRecord, new() {
             if (typeof(T) == typeof(Region)) {
                 uint actualId = LegacyDatDecoders.ResolveRegionFileId(id);
-                if (_inner.TryGet(actualId, out file) && file != null) {
-                    if (file is Region region) {
-                        region.Id = id;
-                    }
+                if (_inner.TryGetFileBytes(DatArchive.Portal, actualId, out var raw) && raw != null &&
+                    LegacyDatDecoders.TryDecodeRegion(raw, LegacyDatVersion.DarkMajesty, 0, out var region)) {
+                    region.Id = id;
+                    file = (T)(object)region;
                     return true;
                 }
 
-                file = (T)(object)LegacyDatDecoders.CreateFallbackRegion(id);
+                // Use the same texture the conversion audit selects. Otherwise
+                // the world reference walk drops all fallback terrain textures.
+                uint fallbackTextureId = _inner.GetAllIdsOfType<SurfaceTexture>().DefaultIfEmpty(0u).Min();
+                file = (T)(object)LegacyDatDecoders.CreateFallbackRegion(id, fallbackTextureId);
                 return true;
             }
 
@@ -1587,12 +1712,10 @@ namespace WorldBuilder.Shared.Lib {
                 return true;
             }
 
-            if (typeof(T) == typeof(EnvCell)
-                && !_inner.TryGet(id, out file)
-                && TryGetFileBytes(DatArchive.Cell, id, out byte[]? cellBytes)
-                && cellBytes != null
-                && LegacyDatDecoders.TryDecodeLegacyEnvCell(cellBytes, out EnvCell? legacyCell)
-                && legacyCell != null) {
+            if (typeof(T) == typeof(EnvCell)) {
+                file = default;
+                if (!TryGetFileBytes(DatArchive.Cell, id, out byte[]? cellBytes) || cellBytes == null
+                    || !LegacyDatDecoders.TryDecodeCellById(id, cellBytes, out var legacyCell)) return false;
                 file = (T)(object)legacyCell;
                 return true;
             }

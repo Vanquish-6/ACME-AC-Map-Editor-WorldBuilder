@@ -64,7 +64,7 @@ public static class RetailClientDatExportValidator {
             }
         }
 
-        foreach (string datFile in new[] { "client_cell_1.dat", "client_portal.dat", "client_local_English.dat" }) {
+        foreach (string datFile in DatProjectModeInfo.RetailDatFiles) {
             ValidateBTreeReadCompatibility(exportDirectory, datFile, errors);
         }
 
@@ -89,7 +89,7 @@ public static class RetailClientDatExportValidator {
             ValidateRegion(reader, errors);
             ValidateCharGen(reader, options, errors, warnings);
             ValidateLocalUi(reader, spec, options, errors);
-            ValidateCatalogPastEof(exportDirectory, reader, errors, warnings);
+            ValidatePayloads(exportDirectory, reader, errors);
         }
         catch (Exception ex) {
             errors.Add($"Could not open export DATs: {ex.Message}");
@@ -174,13 +174,16 @@ public static class RetailClientDatExportValidator {
                 continue;
             }
 
-            byte[] bytes = File.ReadAllBytes(path);
-            if (bytes.Length < 0x100 + EmptyTransactionPrefix.Length) {
+            using var input = File.OpenRead(path);
+            if (input.Length < 0x100 + EmptyTransactionPrefix.Length) {
                 errors.Add($"{datFile}: file too small for transaction journal @0x100");
                 continue;
             }
 
-            if (!bytes.AsSpan(0x100, EmptyTransactionPrefix.Length).SequenceEqual(EmptyTransactionPrefix)) {
+            input.Position = 0x100;
+            var prefix = new byte[EmptyTransactionPrefix.Length];
+            input.ReadExactly(prefix);
+            if (!prefix.AsSpan().SequenceEqual(EmptyTransactionPrefix)) {
                 string message =
                     $"{datFile}: transaction journal @0x100 is not native no-op (0x00504C00); BTree__LoadTree / replay may crash client init";
                 if (datFile is "client_portal.dat" or "client_cell_1.dat" or "client_local_English.dat") {
@@ -512,54 +515,41 @@ public static class RetailClientDatExportValidator {
         }
     }
 
-    static void ValidateCatalogPastEof(
-        string exportDirectory,
-        DefaultDatReaderWriter reader,
-        List<string> errors,
-        List<string> warnings) {
-        ValidateDatabasePastEof(
-            reader.Portal(),
-            Path.Combine(exportDirectory, "client_portal.dat"),
-            errors);
-        ValidateDatabasePastEof(
-            reader,
-            Path.Combine(exportDirectory, "client_cell_1.dat"),
-            errors);
-        ValidateDatabasePastEof(
-            reader,
-            Path.Combine(exportDirectory, "client_local_English.dat"),
-            errors);
-    }
-
-    static void ValidateDatabasePastEof(
-        IDatReaderWriter database,
-        string path,
-        List<string> target) {
-        if (!File.Exists(path)) {
-            return;
-        }
-
-        long length = new FileInfo(path).Length;
-        int pastEof = 0;
-        int readFail = 0;
-        foreach (var file in database.Catalog().Tree) {
-            if (file.Offset <= 0 || file.Offset + file.Size > length) {
-                pastEof++;
+    // DatCatalogTree exposes IDs only. Its compatibility Offset and Size fields
+    // are zero. Follow the actual sector links, including fragmented payloads,
+    // and cross-check each archive against the native catalog independently.
+    static void ValidatePayloads(string directory, IDatReaderWriter reader, List<string> errors) {
+        foreach (var name in DatProjectModeInfo.RetailDatFiles) {
+            var archive = DatCatalog.ArchiveFromFileName(name);
+            try {
+                using var disk = new LegacyDatDatabase(Path.Combine(directory, name), archive == DatArchive.Cell);
+                var ids = reader.ListFileIds(archive);
+                if (disk.Version != LegacyDatVersion.Tod || ids.Length == 0 ||
+                    disk.FileIds.Count() != ids.Length || !ids.ToHashSet().SetEquals(disk.FileIds)) {
+                    errors.Add($"{name}: inconsistent or empty catalog.");
+                    continue;
+                }
+                foreach (var id in ids) {
+                    if (!disk.TryReadFileBytes(id, out var payload)) {
+                        errors.Add($"{name}: unreadable record 0x{id:X8}.");
+                        break;
+                    }
+                    if (id == DatRecordTable.IterationId && !ValidIteration(payload))
+                        errors.Add($"{name}: invalid iteration list in 0x{id:X8}.");
+                }
+                if (!reader.ContainsFile(archive, DatRecordTable.IterationId))
+                    errors.Add($"{name}: missing iteration object.");
             }
-
-            if (!database.Catalog().TryGetFileBytes(file.Id, out _, false)) {
-                readFail++;
+            catch (Exception ex) when (ex is IOException or InvalidDataException) {
+                errors.Add($"{name}: {ex.Message}");
             }
         }
-
-        if (pastEof > 0) {
-            target.Add($"{Path.GetFileName(path)}: {pastEof:N0} catalog entr(y/ies) point past EOF");
-        }
-
-        if (readFail > 0) {
-            target.Add($"{Path.GetFileName(path)}: {readFail:N0} catalog entr(y/ies) failed payload read");
-        }
     }
+
+    internal static bool ValidIteration(ReadOnlySpan<byte> bytes) =>
+        bytes.Length >= 12 && BinaryPrimitives.ReadInt32LittleEndian(bytes[4..])
+            == unchecked(-BinaryPrimitives.ReadInt32LittleEndian(bytes))
+            && BinaryPrimitives.ReadInt32LittleEndian(bytes[8..]) == 1;
 
     static bool TryReadHeader(string path, out int magic, out int blockSize, out int root) {
         magic = 0;

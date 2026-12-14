@@ -24,8 +24,8 @@ public static class LegacyDirectRenderSurface {
             return false;
         }
 
-        long rgbBytes = (long)width * height * 3;
-        return rgbBytes <= int.MaxValue - HeaderSize && file.Length == HeaderSize + rgbBytes;
+        long pixelCount = (long)width * height;
+        return pixelCount <= (int.MaxValue - HeaderSize) / 3 && file.Length == HeaderSize + pixelCount * 3;
     }
 
     public static byte[] Encode(uint id, int width, int height, ReadOnlySpan<byte> rgb) {

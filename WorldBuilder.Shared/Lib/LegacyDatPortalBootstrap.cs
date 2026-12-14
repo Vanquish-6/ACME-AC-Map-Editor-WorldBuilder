@@ -251,12 +251,9 @@ public static class LegacyDatPortalBootstrap {
             return false;
         }
 
-        return LegacyDatPortalCatalogDeduplicator.TryReplacePortalFile(
-            seedPortal,
-            outputPortal,
-            id,
-            portalIteration,
-            seedFileTemplates);
+        if (id == 0 || id == DatRecordTable.IterationId) return false;
+        return LegacyDatPortalCatalogDeduplicator.TryReplacePortalPayload(
+            outputPortal, id, bytes, portalIteration, seedFileTemplates);
     }
 
     private static bool TryCopyPortalFile(

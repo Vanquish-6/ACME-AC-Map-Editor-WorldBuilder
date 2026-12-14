@@ -99,6 +99,12 @@ public static class ObjMonsterImport {
         }
 
         var result = new ObjMonsterImportResult { Triangles = mesh.TriangleCount };
+        if (mesh.GeneratedUvCount > 0)
+            result.Warnings.Add($"Generated planar UVs for {mesh.GeneratedUvCount} corners. Check the texture in preview.");
+        if (!float.IsFinite(options.YawDegrees)) {
+            error = "Enter a finite yaw angle.";
+            return false;
+        }
         ObjPartImport.ConvertUpAxis(mesh, options.UpAxis);
         if (options.FlipV)
             ObjPartImport.FlipV(mesh);
@@ -209,8 +215,8 @@ public static class ObjMonsterImport {
             uint gfxId = setup.Parts[part];
             var source = gfxForPart(part);
             if (source == null) {
-                result.Warnings.Add($"Part {part} has no GfxObj and was skipped.");
-                continue;
+                error = $"Part {part} has no GfxObj. Repair the Setup before importing.";
+                return false;
             }
 
             bool hasTriangles = trianglesByPart.TryGetValue(part, out var triangles) && triangles.Count > 0;
@@ -234,6 +240,7 @@ public static class ObjMonsterImport {
             }
 
             var positions = new List<Vector3>(triangles!.Count * 3);
+            var normalToLocal = Matrix4x4.Transpose(localToSetup);
             var normals = new List<Vector3>(triangles.Count * 3);
             var uvs = new List<Vector2>(triangles.Count * 3);
             var surfaceIndices = new List<int>(triangles.Count * 3);
@@ -244,7 +251,7 @@ public static class ObjMonsterImport {
             foreach (int t in triangles) {
                 for (int c = t * 3; c < t * 3 + 3; c++) {
                     positions.Add(Vector3.Transform(mesh.Positions[c], setupToLocal));
-                    var normal = Vector3.TransformNormal(mesh.Normals[c], setupToLocal);
+                    var normal = Vector3.TransformNormal(mesh.Normals[c], normalToLocal);
                     float length = normal.Length();
                     normals.Add(length > 1e-8f ? normal / length : Vector3.UnitZ);
                     uvs.Add(mesh.Uvs[c]);
@@ -253,7 +260,8 @@ public static class ObjMonsterImport {
                         int global = mesh.SurfaceIndices[c];
                         if (!surfaceSlot.TryGetValue(global, out slot)) {
                             slot = surfaces.Count;
-                            surfaces.Add(mesh.Surfaces[global]);
+                            uint id = mesh.Surfaces[global];
+                            surfaces.Add(id == 0 ? source.Surfaces.FirstOrDefault(0x08000001u) : id);
                             surfaceSlot[global] = slot;
                         }
                     }
@@ -272,8 +280,10 @@ public static class ObjMonsterImport {
                 error = $"Part {part} would need more than {ushort.MaxValue} vertices ({triangles.Count} triangles). Decimate the model or split it across more parts.";
                 return false;
             }
-            if (!mesh.HadUvs)
-                result.Warnings.Add("The OBJ has no texture coordinates; surfaces will look flat until UVs are added.");
+            catch (InvalidOperationException ex) {
+                error = $"Part {part}: {ex.Message}";
+                return false;
+            }
             replacements[gfxId] = target;
         }
 

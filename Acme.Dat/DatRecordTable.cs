@@ -25,6 +25,8 @@ public enum DatKind : uint {
     CharGen = 22,
     SpellTable = 23,
     SpellComponentTable = 24,
+    Animation = 25,
+    MotionTable = 26,
 }
 
 public readonly record struct DatRecordInfo(
@@ -35,6 +37,7 @@ public readonly record struct DatRecordInfo(
     uint Mask
 ) {
     public bool Matches(uint id) {
+        if (Kind == DatKind.EnvCell) return (id & 0xFFFF) is >= 0x0100 and <= 0xFFFD;
         if (Mask != 0) {
             return (id & 0xFFFF) == Mask;
         }
@@ -53,6 +56,8 @@ public static class DatRecordTable {
     public static readonly DatRecordInfo EnvCell = new(DatKind.EnvCell, DatArchive.Cell, 0, 0, 0);
     public static readonly DatRecordInfo GfxObj = new(DatKind.GfxObj, DatArchive.Portal, 0x01000000, 0x01FFFFFF, 0);
     public static readonly DatRecordInfo Setup = new(DatKind.Setup, DatArchive.Portal, 0x02000000, 0x02FFFFFF, 0);
+    public static readonly DatRecordInfo Animation = new(DatKind.Animation, DatArchive.Portal, 0x03000000, 0x03FFFFFF, 0);
+    public static readonly DatRecordInfo MotionTable = new(DatKind.MotionTable, DatArchive.Portal, 0x09000000, 0x09FFFFFF, 0);
     public static readonly DatRecordInfo Palette = new(DatKind.Palette, DatArchive.Portal, 0x04000000, 0x04FFFFFF, 0);
     public static readonly DatRecordInfo SurfaceTexture = new(DatKind.SurfaceTexture, DatArchive.Portal, 0x05000000, 0x05FFFFFF, 0);
     public static readonly DatRecordInfo RenderSurface = new(DatKind.RenderSurface, DatArchive.Portal, 0x06000000, 0x06FFFFFF, 0);
@@ -85,12 +90,6 @@ public static class DatRecordTable {
         if (!TryGet(type, out var info)) {
             return [];
         }
-        if (type == typeof(EnvCell)) {
-            return ids.Where(id => (id & 0xFFFF) != 0xFFFF && (id & 0xFFFF) != 0xFFFE);
-        }
-        if (info.Mask != 0 || info.FirstId != info.LastId || info.FirstId != 0) {
-            return ids.Where(info.Matches);
-        }
         return ids.Where(info.Matches);
     }
 
@@ -99,6 +98,8 @@ public static class DatRecordTable {
         [typeof(LandBlockInfo)] = LandBlockInfo,
         [typeof(EnvCell)] = EnvCell,
         [typeof(Setup)] = Setup,
+        [typeof(Animation)] = Animation,
+        [typeof(MotionTable)] = MotionTable,
         [typeof(Scene)] = Scene,
         [typeof(Palette)] = Palette,
         [typeof(Surface)] = Surface,

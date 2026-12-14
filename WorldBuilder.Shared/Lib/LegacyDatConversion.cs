@@ -224,7 +224,12 @@ namespace WorldBuilder.Shared.Lib {
             var typeAudits = new List<LegacyDatConversionTypeAudit>(TypeDefinitions.Count);
 
             foreach (var definition in TypeDefinitions) {
-                var ids = definition.EnumerateIds(context.Source);
+                // Legacy language.dat is a separate physical catalog. The
+                // retail native reader only mounts client_local_English.dat.
+                var ids = definition.SourceDat == "language.dat" && context.LocalDatabase != null
+                    ? DatRecordTable.FilterIds(definition.ObjectType == "StringTable" ? typeof(StringTable) : typeof(LayoutDesc),
+                        context.LocalDatabase.FileIds).Order().ToArray()
+                    : definition.EnumerateIds(context.Source);
                 var audit = new LegacyDatConversionTypeAudit {
                     ObjectType = definition.ObjectType,
                     SourceDat = definition.SourceDat,

@@ -31,16 +31,38 @@ public sealed class MonsterSession {
     public bool CanUndo => _undo.Count > 0;
     public bool CanRedo => _redo.Count > 0;
 
-    public static MonsterSession Load(IDatReaderWriter dats, uint setupId) {
-        if (!dats.TryGet<Setup>(setupId, out var setup) || setup == null)
+    public static MonsterSession Load(IDatReaderWriter dats, uint setupId, PortalDatDocument? portal = null) {
+        bool TryGet<T>(uint id, out T? record) where T : class, IDatRecord, new() {
+            if (portal?.TryGetEntry<T>(id, out record) == true && record != null) return true;
+            return dats.TryGet<T>(id, out record) && record != null;
+        }
+        if (!TryGet<Setup>(setupId, out var setup) || setup == null)
             throw new InvalidOperationException($"Setup 0x{setupId:X8} was not found.");
         var gfx = new Dictionary<uint, GfxObj>();
         foreach (uint part in setup.Parts.Distinct()) {
-            if (!dats.TryGet<GfxObj>(part, out var obj) || obj == null)
+            if (!TryGet<GfxObj>(part, out var obj) || obj == null)
                 throw new InvalidOperationException($"Setup 0x{setupId:X8} part GfxObj 0x{part:X8} was not found.");
             gfx[part] = obj;
         }
-        return FromRecords(setup, gfx);
+        var session = FromRecords(setup, gfx);
+        // Keep published project textures available in the reloaded session's
+        // preview and saved .monster project. Original DAT materials stay in DATs.
+        if (portal != null) {
+            foreach (uint id in gfx.Values.SelectMany(mesh => mesh.Surfaces).Distinct()) {
+                if (!TryGet<Surface>(id, out var surface) || surface == null) continue;
+                if (portal.TryGetEntry<Surface>(id, out var ownSurface) && ownSurface != null)
+                    session.Surfaces[id] = Copy(ownSurface);
+                if (surface.OrigTextureId == 0) continue;
+                if (!TryGet<SurfaceTexture>(surface.OrigTextureId, out var texture) || texture == null) continue;
+                if (portal.TryGetEntry<SurfaceTexture>(texture.Id, out var ownTexture) && ownTexture != null)
+                    session.SurfaceTextures[texture.Id] = Copy(ownTexture);
+                foreach (uint renderId in texture.Textures) {
+                    if (portal.TryGetEntry<RenderSurface>(renderId, out var image) && image != null)
+                        session.RenderSurfaces[renderId] = Copy(image);
+                }
+            }
+        }
+        return session;
     }
 
     public static MonsterSession FromRecords(Setup sourceSetup, IReadOnlyDictionary<uint, GfxObj> sourceGfx) {
@@ -215,11 +237,8 @@ public sealed class MonsterSession {
     public bool ReplacePartFromObj(int partIndex, string objText, ObjPartReplaceOptions options, out string? error) {
         error = null;
         var gfx = RequirePart(partIndex);
-        if (!ObjPartImport.TryParse(objText, deduplicate: false, partIndex, out var mesh, out error) || mesh == null) {
-            // A file whose _partN groups all belong to other parts parses to nothing; try it whole.
-            if (!ObjPartImport.TryParse(objText, deduplicate: false, partIndex: null, out mesh, out error) || mesh == null)
-                return false;
-        }
+        if (!ObjPartImport.TryParse(objText, deduplicate: false, partIndex, out var mesh, out error) || mesh == null)
+            return false;
         if (mesh.Positions.Count == 0) {
             error ??= "OBJ has no faces for this part.";
             return false;
@@ -233,7 +252,13 @@ public sealed class MonsterSession {
                 error = "Load a Setup before converting assembled coordinates.";
                 return false;
             }
-            ObjPartImport.ConvertAssembledToLocal(mesh, SetupAssembly.LocalToSetup(WorkingSetup, partIndex));
+            try {
+                ObjPartImport.ConvertAssembledToLocal(mesh, SetupAssembly.LocalToSetup(WorkingSetup, partIndex));
+            }
+            catch (InvalidOperationException ex) {
+                error = ex.Message;
+                return false;
+            }
         }
         else if (MathF.Abs(options.YawDegrees) > 1e-4f) {
             ObjPartImport.TransformInPlace(mesh, 1f, options.YawDegrees, Vector3.Zero);
@@ -243,7 +268,9 @@ public sealed class MonsterSession {
             if (stats.Size.LengthSquared() > 1e-10f)
                 ObjPartImport.FitCentered(mesh, stats.Min, stats.Max);
         }
-        var surfaces = mesh.Surfaces.Count > 0 ? mesh.Surfaces : gfx.Surfaces.ToList();
+        var surfaces = mesh.Surfaces.Count > 0
+            ? mesh.Surfaces.Select(id => id == 0 ? gfx.Surfaces.FirstOrDefault(0x08000001u) : id).ToList()
+            : gfx.Surfaces.ToList();
         if (surfaces.Count == 0)
             surfaces = [0x08000001u];
         bool deduplicate = options.Deduplicate || mesh.Positions.Count > ushort.MaxValue;
@@ -255,8 +282,14 @@ public sealed class MonsterSession {
             error = $"The OBJ needs more than {ushort.MaxValue} vertices ({mesh.TriangleCount} triangles). Decimate it first.";
             return false;
         }
+        catch (InvalidOperationException ex) {
+            error = ex.Message;
+            return false;
+        }
         RememberUndo();
         GfxById[gfx.Id] = target;
+        if (WorkingSetup != null)
+            ObjMonsterImport.GrowSpheres(WorkingSetup, id => GfxById.GetValueOrDefault(id));
         _redo.Clear();
         return true;
     }
@@ -313,8 +346,8 @@ public sealed class MonsterSession {
         IEnumerable<uint> existingSurfaceTextureIds,
         IEnumerable<uint> existingRenderSurfaceIds,
         string? source = null) {
-        if (width <= 0 || height <= 0 || bgra.Length != width * height * 4)
-            throw new ArgumentException($"Texture '{name}' must be {width}x{height} BGRA ({width * height * 4} bytes), got {bgra.Length}.");
+        if (width <= 0 || height <= 0 || (long)width * height > Array.MaxLength / 4 || bgra.Length != width * height * 4)
+            throw new ArgumentException($"Texture '{name}' must contain exactly four BGRA bytes per pixel for {width}x{height}, got {bgra.Length} bytes.");
         uint surfaceId = Services.CustomTextureStore.AllocateSurfaceGid(existingSurfaceIds.Concat(Surfaces.Keys));
         uint textureId = ObjSingleMeshImporter.AllocateNextId(0x05000000, existingSurfaceTextureIds.Concat(SurfaceTextures.Keys));
         uint renderId = ObjSingleMeshImporter.AllocateNextId(0x06000000, existingRenderSurfaceIds.Concat(RenderSurfaces.Keys));
@@ -433,12 +466,12 @@ public sealed class MonsterSession {
             existingDatIds);
     }
 
-    public string PublishSummary(MonsterValidationReport report) {
+    public string PublishSummary(MonsterValidationReport report, DatProjectMode mode = DatProjectMode.Retail) {
         if (WorkingSetup == null)
             return "Load a Setup first.";
         var lines = new List<string> {
             Project.Cloned
-                ? "Publish adds these records to the project portal overlay. Export DATs to write client_portal.dat."
+                ? $"Publish adds these records to the project portal overlay. Export DATs to write {(mode == DatProjectMode.LegacyPreTod ? "portal.dat" : "client_portal.dat")}."
                 : "Clone the monster first. Publish will not overwrite the source Setup.",
             "",
             $"Source Setup: {Project.SourceSetup}",
@@ -460,7 +493,24 @@ public sealed class MonsterSession {
         return string.Join("\n", lines);
     }
 
-    public void Publish(PortalDatDocument portal) {
+    public void ValidateLegacyExport() {
+        if (WorkingSetup == null) throw new InvalidOperationException("Load a Setup first.");
+        if (!LegacyModelWriter.TryEncodeSetup(WorkingSetup, out _, out var setupError))
+            throw new InvalidOperationException(setupError);
+        foreach (var gfx in GfxById.Values) {
+            if (!LegacyModelWriter.TryEncodeGfxObj(gfx, out _, out var error))
+                throw new InvalidOperationException($"Part 0x{gfx.Id:X8}: {error}");
+        }
+        var used = GfxById.Values.SelectMany(gfx => gfx.Surfaces).ToHashSet();
+        var surfaces = Surfaces.Where(pair => used.Contains(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value);
+        var textureIds = surfaces.Values.Select(surface => surface.OrigTextureId).ToHashSet();
+        var textures = SurfaceTextures.Where(pair => textureIds.Contains(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value);
+        var renderIds = textures.Values.SelectMany(texture => texture.Textures).ToHashSet();
+        var renders = RenderSurfaces.Where(pair => renderIds.Contains(pair.Key)).ToDictionary(pair => pair.Key, pair => pair.Value);
+        LegacyModelTextureWriter.Encode(surfaces, textures, renders);
+    }
+
+    public void Publish(PortalDatDocument portal, DatProjectMode mode = DatProjectMode.Retail) {
         if (WorkingSetup == null)
             throw new InvalidOperationException("Load a Setup first.");
         if (!Project.Cloned)
@@ -468,6 +518,7 @@ public sealed class MonsterSession {
         var report = Validate(surfaceExists: null, existingDatIds: null);
         if (report.HasFatal)
             throw new InvalidOperationException(report.Fatals.First().Message);
+        if (mode == DatProjectMode.LegacyPreTod) ValidateLegacyExport();
         foreach (var gfx in GfxById.Values)
             GfxObjMesh.Commit(gfx, topologyChanged: false);
         portal.SetEntry(WorkingSetup.Id, WorkingSetup);

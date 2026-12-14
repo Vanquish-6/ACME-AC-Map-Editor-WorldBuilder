@@ -18,7 +18,7 @@ namespace WorldBuilder.Shared.Lib {
     ///    branch slots in non-empty leaf nodes. Loaders check Branches[0]!=0 to
     ///    detect internal nodes, so it misidentifies leaves as internal nodes
     ///    and tries to traverse phantom children.
-    ///    Fix: after writing, walk the B-tree and replace 0xCDCDCDCD with 0.
+    ///    Fix: after writing, repair only confirmed leaf markers at branch[0].
     /// </summary>
     public static class DatExportFixer {
         public readonly record struct DatBTreeReadCompatibilityIssues(
@@ -189,31 +189,13 @@ namespace WorldBuilder.Shared.Lib {
                     }
                 }
 
-                bool hasRealBranch = false;
-                int branchCount = 0;
-                for (int i = 0; i < MAX_BRANCHES; i++) {
-                    uint b = BinaryPrimitives.ReadUInt32LittleEndian(nodeBuf.AsSpan(i * 4, 4));
-                    if (b != 0 && b != SENTINEL) {
-                        branchCount = i + 1;
-                        hasRealBranch = true;
-                    }
-                }
-
-                if (hasRealBranch && fileCount > 0) {
-                    branchCount = Math.Min(fileCount + 1, MAX_BRANCHES);
-                }
-
-                if (branchCount > 0) {
-                    for (int i = 0; i < branchCount; i++) {
-                        int childOffset = BinaryPrimitives.ReadInt32LittleEndian(nodeBuf.AsSpan(i * 4, 4));
-                        if (childOffset > 0 && childOffset < fs.Length
-                            && childOffset != unchecked((int)SENTINEL)) {
-                            stack.Push(childOffset);
-                        }
-                    }
+                uint first = BinaryPrimitives.ReadUInt32LittleEndian(nodeBuf);
+                if (first is 0 or SENTINEL || fileCount < 0 || fileCount > MAX_FILES) continue;
+                for (int i = 0; i <= fileCount; i++) {
+                    int child = BinaryPrimitives.ReadInt32LittleEndian(nodeBuf.AsSpan(i * 4));
+                    if (ValidSector(fs, blockSize, child)) stack.Push(child);
                 }
             }
-
             return usedExtent > HEADER_OFFSET;
         }
 
@@ -233,282 +215,112 @@ namespace WorldBuilder.Shared.Lib {
         }
 
         /// <summary>
-        /// Walks the entire B-tree after export and replaces 0xCDCDCDCD sentinel
-        /// values in leaf node branch slots with 0x00000000 so DAT loaders
-        /// correctly identify them as leaf nodes.
-        /// Must be called AFTER disposing the DatReaderWriter.
+        /// Only branch[0] classifies a leaf. Retail archives can contain stale offsets
+        /// or 0xCDCDCDCD in every other unused slot. Never follow or clear those slots.
         /// </summary>
-        public static int CountLeafBranchSentinels(string datPath) {
-            if (!File.Exists(datPath)) {
-                return 0;
-            }
-
-            using var fs = new FileStream(datPath, FileMode.Open, FileAccess.Read, FileShare.Read);
-            return CountOrFixLeafBranchSentinels(fs, writeFixups: false);
-        }
+        public static int CountLeafBranchSentinels(string datPath) =>
+            InspectReadCompatibility(datPath).NodesWithBranch0Sentinel;
 
         public static void FixLeafBranchSentinels(string datPath) {
             if (!File.Exists(datPath)) return;
-
             using var fs = new FileStream(datPath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
-            CountOrFixLeafBranchSentinels(fs, writeFixups: true);
+            var leaves = new List<int>();
+            var issues = InspectReadCompatibility(fs, leaves);
+            if (issues.TotalIssues != leaves.Count)
+                throw new InvalidDataException($"Cannot repair {Path.GetFileName(datPath)}. Invalid catalog nodes or sector links were found.");
+
+            // The first pointer is immediately after the four-byte sector link.
+            // Never rewrite a node chain, even when only one leaf needs repair.
+            if (leaves.Count == 0) return;
+            Span<byte> zero = stackalloc byte[4];
+            zero.Clear();
+            foreach (int offset in leaves) {
+                fs.Position = (long)offset + 4;
+                fs.Write(zero);
+            }
             fs.Flush();
+            Console.WriteLine($"[DatExportFixer] Repaired {leaves.Count} leaf markers in {Path.GetFileName(datPath)}");
         }
 
-        /// <summary>
-        /// Reports B-tree states that the retail client can actually walk into during init.
-        /// Retail DATs often contain 0xCDCDCDCD in unused leaf slots, so only branch[0]
-        /// and active internal branch slots are treated as read-compatibility hazards.
-        /// </summary>
         public static DatBTreeReadCompatibilityIssues InspectReadCompatibility(string datPath) {
-            if (!File.Exists(datPath)) {
-                return default;
-            }
-
+            if (!File.Exists(datPath)) return default;
             using var fs = new FileStream(datPath, FileMode.Open, FileAccess.Read, FileShare.Read);
             return InspectReadCompatibility(fs);
         }
 
-        static int CountOrFixLeafBranchSentinels(FileStream fs, bool writeFixups) {
-            if (fs.Length < HEADER_OFFSET + 80) {
-                return 0;
-            }
-
-            var headerBuf = new byte[80];
+        static DatBTreeReadCompatibilityIssues InspectReadCompatibility(FileStream fs, List<int>? leaves = null) {
+            if (fs.Length < HEADER_OFFSET + 80) return default;
+            Span<byte> header = stackalloc byte[80];
             fs.Position = HEADER_OFFSET;
-            fs.ReadExactly(headerBuf, 0, 80);
+            fs.ReadExactly(header);
+            if (BinaryPrimitives.ReadInt32LittleEndian(header) != EXPECTED_MAGIC) return default;
+            int blockSize = BinaryPrimitives.ReadInt32LittleEndian(header[4..]);
+            int rootBlock = BinaryPrimitives.ReadInt32LittleEndian(header[32..]);
+            if (!ValidSector(fs, blockSize, rootBlock))
+                return new DatBTreeReadCompatibilityIssues(0, 0, 0, 1);
 
-            int magic = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(0, 4));
-            if (magic != EXPECTED_MAGIC) {
-                return 0;
-            }
-
-            int blockSize = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(4, 4));
-            int rootBlock = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(32, 4));
-
-            if (blockSize <= 4 || rootBlock <= 0) {
-                return 0;
-            }
-
-            int sentinelNodes = 0;
-            var visited = new HashSet<int>();
+            int invalidCounts = 0, leafSentinels = 0, activeSentinels = 0, invalidOffsets = 0;
+            var visitedSectors = new HashSet<int>();
             var stack = new Stack<int>();
             stack.Push(rootBlock);
-
-            int nodeDataSize = NODE_HEADER_SIZE + MAX_FILES * FILE_ENTRY_SIZE;
-            var nodeBuf = new byte[nodeDataSize];
-
-            while (stack.Count > 0) {
-                int nodeOffset = stack.Pop();
-                if (nodeOffset <= 0 || nodeOffset >= fs.Length || !visited.Add(nodeOffset)) continue;
-
+            var node = new byte[NODE_HEADER_SIZE + MAX_FILES * FILE_ENTRY_SIZE];
+            while (stack.TryPop(out int offset)) {
                 try {
-                    Array.Clear(nodeBuf);
-                    ReadBlockChain(fs, blockSize, nodeOffset, nodeBuf, nodeDataSize);
+                    ReadBlockChain(fs, blockSize, offset, node, node.Length, visitedSectors);
                 }
-                catch {
+                catch (InvalidDataException) {
+                    invalidOffsets++;
+                    continue;
+                }
+                int count = BinaryPrimitives.ReadInt32LittleEndian(node.AsSpan(MAX_BRANCHES * 4));
+                if (count < 0 || count > MAX_FILES) {
+                    invalidCounts++;
                     continue;
                 }
 
-                int fileCount = BinaryPrimitives.ReadInt32LittleEndian(
-                    nodeBuf.AsSpan(MAX_BRANCHES * 4, 4));
-
-                if (fileCount < 0 || fileCount > MAX_FILES) continue;
-
-                int branchCount = 0;
-                bool hasRealBranch = false;
-                for (int i = 0; i < MAX_BRANCHES; i++) {
-                    uint b = BinaryPrimitives.ReadUInt32LittleEndian(
-                        nodeBuf.AsSpan(i * 4, 4));
-                    if (b != 0 && b != SENTINEL) {
-                        branchCount = i + 1;
-                        hasRealBranch = true;
+                uint first = BinaryPrimitives.ReadUInt32LittleEndian(node);
+                if (first == 0) continue;
+                if (first == SENTINEL) {
+                    leafSentinels++;
+                    // A real child paired with a missing first branch is ambiguous.
+                    // Refuse the write rather than turning an internal node into a leaf.
+                    for (int i = 1; i <= count; i++) {
+                        uint branch = BinaryPrimitives.ReadUInt32LittleEndian(node.AsSpan(i * 4));
+                        if (branch is 0 or SENTINEL) continue;
+                        invalidOffsets++;
+                        break;
                     }
+                    leaves?.Add(offset);
+                    continue;
                 }
 
-                if (hasRealBranch && fileCount > 0) {
-                    branchCount = Math.Min(fileCount + 1, MAX_BRANCHES);
-                }
-
-                if (branchCount > 0) {
-                    for (int i = 0; i < branchCount; i++) {
-                        int childOffset = BinaryPrimitives.ReadInt32LittleEndian(
-                            nodeBuf.AsSpan(i * 4, 4));
-                        if (childOffset > 0 && childOffset < fs.Length
-                            && childOffset != unchecked((int)SENTINEL)) {
-                            stack.Push(childOffset);
-                        }
-                    }
-                }
-
-                bool needsFixup = false;
-                for (int i = 0; i < MAX_BRANCHES; i++) {
-                    uint b = BinaryPrimitives.ReadUInt32LittleEndian(
-                        nodeBuf.AsSpan(i * 4, 4));
-                    if (b == SENTINEL) {
-                        BinaryPrimitives.WriteUInt32LittleEndian(
-                            nodeBuf.AsSpan(i * 4, 4), 0);
-                        needsFixup = true;
-                    }
-                }
-
-                if (needsFixup) {
-                    sentinelNodes++;
-                    if (writeFixups) {
-                        try {
-                            WriteBlockChain(fs, blockSize, nodeOffset, nodeBuf, nodeDataSize);
-                        }
-                        catch {
-                            Console.WriteLine(
-                                $"[DatExportFixer] Warning: failed to write fixup for node at 0x{nodeOffset:X8}");
-                        }
-                    }
+                for (int i = 0; i <= count; i++) {
+                    int child = BinaryPrimitives.ReadInt32LittleEndian(node.AsSpan(i * 4));
+                    if (child == unchecked((int)SENTINEL)) activeSentinels++;
+                    else if (!ValidSector(fs, blockSize, child)) invalidOffsets++;
+                    else stack.Push(child);
                 }
             }
-
-            if (writeFixups && sentinelNodes > 0) {
-                Console.WriteLine(
-                    $"[DatExportFixer] Fixed {sentinelNodes} leaf node(s) in {Path.GetFileName(fs.Name)}");
-            }
-
-            return sentinelNodes;
+            return new DatBTreeReadCompatibilityIssues(invalidCounts, leafSentinels, activeSentinels, invalidOffsets);
         }
 
-        static DatBTreeReadCompatibilityIssues InspectReadCompatibility(FileStream fs) {
-            if (fs.Length < HEADER_OFFSET + 80) {
-                return default;
-            }
-
-            var headerBuf = new byte[80];
-            fs.Position = HEADER_OFFSET;
-            fs.ReadExactly(headerBuf, 0, 80);
-
-            int magic = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(0, 4));
-            if (magic != EXPECTED_MAGIC) {
-                return default;
-            }
-
-            int blockSize = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(4, 4));
-            int rootBlock = BinaryPrimitives.ReadInt32LittleEndian(headerBuf.AsSpan(32, 4));
-            if (blockSize <= 4 || rootBlock <= 0) {
-                return default;
-            }
-
-            int nodesWithInvalidFileCount = 0;
-            int nodesWithBranch0Sentinel = 0;
-            int activeBranchSentinels = 0;
-            int activeBranchInvalidOffsets = 0;
-
-            var visited = new HashSet<int>();
-            var stack = new Stack<int>();
-            stack.Push(rootBlock);
-
-            int nodeDataSize = NODE_HEADER_SIZE + MAX_FILES * FILE_ENTRY_SIZE;
-            var nodeBuf = new byte[nodeDataSize];
-
-            while (stack.Count > 0) {
-                int nodeOffset = stack.Pop();
-                if (nodeOffset <= 0 || nodeOffset >= fs.Length || !visited.Add(nodeOffset)) {
-                    continue;
-                }
-
-                try {
-                    Array.Clear(nodeBuf);
-                    ReadBlockChain(fs, blockSize, nodeOffset, nodeBuf, nodeDataSize);
-                }
-                catch {
-                    continue;
-                }
-
-                int fileCount = BinaryPrimitives.ReadInt32LittleEndian(nodeBuf.AsSpan(MAX_BRANCHES * 4, 4));
-                if (fileCount < 0 || fileCount > MAX_FILES) {
-                    nodesWithInvalidFileCount++;
-                    continue;
-                }
-
-                uint branch0 = BinaryPrimitives.ReadUInt32LittleEndian(nodeBuf.AsSpan(0, 4));
-                if (branch0 == SENTINEL) {
-                    nodesWithBranch0Sentinel++;
-                    continue;
-                }
-
-                bool isInternalNode = branch0 != 0;
-                if (!isInternalNode) {
-                    continue;
-                }
-
-                int activeBranchCount = Math.Min(fileCount + 1, MAX_BRANCHES);
-                for (int i = 0; i < activeBranchCount; i++) {
-                    int childOffset = BinaryPrimitives.ReadInt32LittleEndian(nodeBuf.AsSpan(i * 4, 4));
-                    if (childOffset == unchecked((int)SENTINEL)) {
-                        activeBranchSentinels++;
-                        continue;
-                    }
-
-                    if (childOffset <= 0 || childOffset >= fs.Length) {
-                        activeBranchInvalidOffsets++;
-                        continue;
-                    }
-
-                    stack.Push(childOffset);
-                }
-            }
-
-            return new DatBTreeReadCompatibilityIssues(
-                nodesWithInvalidFileCount,
-                nodesWithBranch0Sentinel,
-                activeBranchSentinels,
-                activeBranchInvalidOffsets);
-        }
+        private static bool ValidSector(FileStream fs, int blockSize, int offset) =>
+            blockSize >= 8 && offset >= HEADER_OFFSET + 80 && offset % blockSize == 0 && offset <= fs.Length - blockSize;
 
         private static void ReadBlockChain(FileStream fs, int blockSize, int startBlock,
-            byte[] buffer, int bytesToRead) {
-            int currentBlock = startBlock;
-            int bufferOffset = 0;
-            var ptrBuf = new byte[4];
-            int dataPerBlock = blockSize - 4;
-
-            while (bufferOffset < bytesToRead && currentBlock > 0) {
-                int toRead = Math.Min(dataPerBlock, bytesToRead - bufferOffset);
-
-                fs.Position = currentBlock + 4;
-                int read = fs.Read(buffer, bufferOffset, toRead);
-                bufferOffset += read;
-                if (read < toRead) break;
-
-                if (bufferOffset < bytesToRead) {
-                    fs.Position = currentBlock;
-                    fs.ReadExactly(ptrBuf, 0, 4);
-                    currentBlock = BinaryPrimitives.ReadInt32LittleEndian(ptrBuf);
-                }
-                else {
-                    break;
-                }
-            }
-        }
-
-        private static void WriteBlockChain(FileStream fs, int blockSize, int startBlock,
-            byte[] buffer, int bytesToWrite) {
-            int currentBlock = startBlock;
-            int bufferOffset = 0;
-            var ptrBuf = new byte[4];
-            int dataPerBlock = blockSize - 4;
-
-            while (bufferOffset < bytesToWrite && currentBlock > 0) {
-                int toWrite = Math.Min(dataPerBlock, bytesToWrite - bufferOffset);
-
-                fs.Position = currentBlock + 4;
-                fs.Write(buffer, bufferOffset, toWrite);
-                bufferOffset += toWrite;
-
-                if (bufferOffset < bytesToWrite) {
-                    fs.Position = currentBlock;
-                    fs.ReadExactly(ptrBuf, 0, 4);
-                    currentBlock = BinaryPrimitives.ReadInt32LittleEndian(ptrBuf);
-                }
-                else {
-                    break;
-                }
+            byte[] buffer, int bytesToRead, HashSet<int>? visitedSectors = null) {
+            visitedSectors ??= new HashSet<int>();
+            int current = startBlock;
+            Span<byte> link = stackalloc byte[4];
+            for (int position = 0; position < bytesToRead;) {
+                if (!ValidSector(fs, blockSize, current) || !visitedSectors.Add(current))
+                    throw new InvalidDataException($"Invalid or reused catalog sector 0x{current:X8}.");
+                fs.Position = current;
+                fs.ReadExactly(link);
+                int length = Math.Min(blockSize - link.Length, bytesToRead - position);
+                fs.ReadExactly(buffer.AsSpan(position, length));
+                position += length;
+                current = BinaryPrimitives.ReadInt32LittleEndian(link);
             }
         }
     }

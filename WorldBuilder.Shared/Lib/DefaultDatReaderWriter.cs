@@ -8,10 +8,17 @@ namespace WorldBuilder.Shared.Lib {
         private readonly bool _canWrite;
         private readonly FileCachingStrategy _fileCaching;
         private readonly Dictionary<DatArchive, uint[]> _idCache = new();
+        private readonly Dictionary<DatArchive, IReadOnlyDictionary<uint, LegacyDatFileEntry>> _readOnlyCatalogs = new();
+        private readonly Dictionary<DatArchive, Dictionary<uint, DatRecordTemplate>> _pendingTemplates = new();
         private readonly Dictionary<(Type Type, uint Id), object> _recordCache = new();
         private readonly LinkedList<(Type Type, uint Id)> _envLruOrder = new();
         private readonly Dictionary<(Type Type, uint Id), LinkedListNode<(Type Type, uint Id)>> _envLruNodes = new();
         private readonly DatArchive _primaryArchive;
+        private readonly string? _isolatedSource;
+        private readonly bool _filePath;
+        private readonly DateTime _sourceStamp;
+        private bool _modified;
+        private bool _disposed;
 
         /// <summary>
         /// Environments are large (every CellStruct). Catalog scans must not pin thousands of them.
@@ -32,7 +39,7 @@ namespace WorldBuilder.Shared.Lib {
 
         public DefaultDatReaderWriter(string datPath, DatAccessType accessType,
             FileCachingStrategy fileCaching, IndexCachingStrategy indexCaching)
-            : this(NormalizePath(datPath, out var archive), accessType, fileCaching, indexCaching, archive) {
+            : this(datPath, accessType, fileCaching, indexCaching, DatDirectoryLayout.ArchiveFromPath(datPath)) {
         }
 
         public DefaultDatReaderWriter(string datPath, DatAccessType accessType, DatArchive primaryArchive)
@@ -48,26 +55,25 @@ namespace WorldBuilder.Shared.Lib {
             _fileCaching = fileCaching;
             _ = indexCaching;
             _primaryArchive = primaryArchive;
-            if (accessType == DatAccessType.ReadWrite && Directory.Exists(datPath)) {
-                SyncRetailClientDatHeaderSizes(datPath);
-            }
-
-            DatDirectory = Path.GetFullPath(datPath);
             _canWrite = accessType == DatAccessType.ReadWrite;
-            Mode = DetectMode(datPath);
-            CacheNamespace = DatCacheNamespace.FromDatDirectory(datPath, Mode);
-            _native = new AethDatNative(DatDirectory, _canWrite);
-        }
-
-        private static string NormalizePath(string datPath, out DatArchive archive) {
-            archive = Directory.Exists(datPath)
-                ? DatArchive.Portal
-                : DatDirectoryLayout.ArchiveFromPath(datPath);
-            if (File.Exists(datPath) && !Directory.Exists(datPath)) {
-                return DatDirectoryLayout.Isolate(datPath, DatDirectoryLayout.RetailFileName(archive));
+            string path = Path.GetFullPath(datPath);
+            _filePath = File.Exists(path);
+            DatDirectory = DatDirectoryLayout.Isolate(path, DatDirectoryLayout.RetailFileName(primaryArchive), out bool temporary);
+            if (temporary) {
+                _isolatedSource = path;
+                _sourceStamp = File.GetLastWriteTimeUtc(path);
             }
-
-            return datPath;
+            try {
+                Mode = DetectMode(DatDirectory);
+                if (_canWrite && Mode == DatProjectMode.Retail)
+                    SyncRetailClientDatHeaderSizes(DatDirectory);
+                CacheNamespace = DatCacheNamespace.FromDatDirectory(DatDirectory, Mode);
+                _native = new AethDatNative(DatDirectory, _canWrite);
+            }
+            catch {
+                if (_isolatedSource != null) CleanUpTemporaryArchive();
+                throw;
+            }
         }
 
         public static DefaultDatReaderWriter CreateEmpty(string datPath) {
@@ -75,6 +81,11 @@ namespace WorldBuilder.Shared.Lib {
             native.Dispose();
             return new DefaultDatReaderWriter(datPath, DatAccessType.ReadWrite);
         }
+
+        // Set only during staged project exports. Observe raw, typed and
+        // texture writes at the common boundary so the final bytes can be
+        // checked after native flush, journal updates and any conversion.
+        internal Action<DatArchive, uint, byte[]>? RecordWritten { get; set; }
 
         public bool ContainsFile(DatArchive archive, uint id) {
             lock (_lock) {
@@ -117,11 +128,13 @@ namespace WorldBuilder.Shared.Lib {
         }
 
         /// <summary>
-        /// Legacy portal/cell folders do not include client_local or client_highres.
+        /// Conversion utilities can also open just one archive, such as client_local.
         /// The native library reports those missing archives as "kind N is not open".
         /// </summary>
         static bool IsOptionalArchiveClosed(IOException ex) =>
-            ex.Message.Contains("kind 2 is not open", StringComparison.OrdinalIgnoreCase)
+            ex.Message.Contains("kind 0 is not open", StringComparison.OrdinalIgnoreCase)
+            || ex.Message.Contains("kind 1 is not open", StringComparison.OrdinalIgnoreCase)
+            || ex.Message.Contains("kind 2 is not open", StringComparison.OrdinalIgnoreCase)
             || ex.Message.Contains("kind 3 is not open", StringComparison.OrdinalIgnoreCase);
 
         public bool TryGetFileBytes(DatArchive archive, uint id, out byte[]? bytes, bool autoDecompress) {
@@ -130,23 +143,60 @@ namespace WorldBuilder.Shared.Lib {
         }
 
         public bool TryGetFileBytes(uint id, out byte[]? bytes, bool autoDecompress = false) =>
-            ((IDatReaderWriter)this).TryGetFileBytes(id, out bytes, autoDecompress);
+            _filePath ? TryGetFileBytes(_primaryArchive, id, out bytes) : DatByteAccess.Read(this, id, out bytes);
 
         public bool TryWriteFileBytes(DatArchive archive, uint id, byte[] bytes, int iteration = 0) {
             lock (_lock) {
                 if (!_canWrite) return false;
                 _native.WriteFileBytes(archive, id, bytes, iteration);
+                RecordWritten?.Invoke(archive, id, bytes);
+                _modified = true;
                 _idCache.Remove(archive);
                 InvalidateRecordCache(id);
                 return true;
             }
         }
 
+        internal bool TryWriteWithTemplate(DatArchive archive, uint id, byte[] bytes, DatBTreeFile template) {
+            lock (_lock) {
+                if (!TryWriteFileBytes(archive, id, bytes, template.Iteration)) return false;
+                StageTemplate(archive, id, template);
+                return true;
+            }
+        }
+
+        private void StageTemplate(DatArchive archive, uint id, DatBTreeFile template) {
+            if (!_pendingTemplates.TryGetValue(archive, out var rows)) _pendingTemplates[archive] = rows = new();
+            rows[id] = new DatRecordTemplate(template.Version, template.Flags, template.Date);
+        }
+
+        private LegacyDatDatabase OpenCatalog(DatArchive archive, uint? id, bool patch = false) =>
+            LegacyDatDatabase.OpenRetailCatalog(Path.Combine(DatDirectory, DatDirectoryLayout.RetailFileName(archive)),
+                archive == DatArchive.Cell, id, patch);
+
+        internal IReadOnlyDictionary<uint, LegacyDatFileEntry> ReadCatalog(DatArchive archive, uint? id = null) {
+            lock (_lock) {
+                if (_readOnlyCatalogs.TryGetValue(archive, out var rows)) return rows;
+                using var db = OpenCatalog(archive, id);
+                rows = db.Snapshot(_pendingTemplates.GetValueOrDefault(archive));
+                if (!_canWrite && id == null) _readOnlyCatalogs[archive] = rows;
+                return rows;
+            }
+        }
+
+        private void ApplyTemplates() {
+            foreach (var (archive, templates) in _pendingTemplates) {
+                using var db = OpenCatalog(archive, templates.Count == 1 ? templates.Keys.First() : null, patch: true);
+                db.ApplyRetailTemplates(templates);
+            }
+            _pendingTemplates.Clear();
+        }
+
         public bool TryWriteFileBytes(DatArchive archive, uint id, byte[] bytes, int length, int iteration) =>
-            ((IDatReaderWriter)this).TryWriteFileBytes(archive, id, bytes, length, iteration);
+            DatByteAccess.Write(this, archive, id, bytes, length, iteration);
 
         public bool TryWriteFileBytes(uint id, byte[] bytes, int length, int iteration) =>
-            ((IDatReaderWriter)this).TryWriteFileBytes(id, bytes, length, iteration);
+            DatByteAccess.Write(this, _filePath ? _primaryArchive : null, id, bytes, length, iteration);
 
         public int GetIteration(DatArchive archive) {
             lock (_lock) return _native.GetIteration(archive);
@@ -156,6 +206,8 @@ namespace WorldBuilder.Shared.Lib {
             lock (_lock) {
                 if (!_canWrite) return;
                 _native.SetIteration(archive, iteration);
+                _modified = true;
+                _idCache.Remove(archive);
             }
         }
 
@@ -167,13 +219,18 @@ namespace WorldBuilder.Shared.Lib {
             lock (_lock) {
                 if (!_canWrite) return;
                 _native.ResetTree(archive);
+                _pendingTemplates.Remove(archive);
+                _modified = true;
                 _idCache.Remove(archive);
                 InvalidateRecordCache();
             }
         }
 
         public void Flush() {
-            lock (_lock) _native.Flush();
+            lock (_lock) {
+                _native.Flush();
+                ApplyTemplates();
+            }
         }
 
         public bool TryGetLandblock(uint id, out LandBlock file) {
@@ -190,6 +247,8 @@ namespace WorldBuilder.Shared.Lib {
                 if (!_canWrite) return false;
                 byte[] bytes = AethDatNative.EncodeLandblock(file);
                 _native.WriteFileBytes(DatArchive.Cell, file.Id, bytes, iteration);
+                RecordWritten?.Invoke(DatArchive.Cell, file.Id, bytes);
+                _modified = true;
                 _idCache.Remove(DatArchive.Cell);
                 return true;
             }
@@ -231,7 +290,11 @@ namespace WorldBuilder.Shared.Lib {
 
             T decoded;
             try {
-                decoded = AethDatNative.DecodeStatic<T>((uint)info.Kind, bytes);
+                decoded = info.Kind switch {
+                    DatKind.StringTable => (T)(object)RetailStringTableCodec.Decode(bytes, id),
+                    DatKind.LayoutDesc => (T)(object)LayoutDescBinary.Decode(bytes),
+                    _ => AethDatNative.DecodeStatic<T>((uint)info.Kind, bytes),
+                };
                 AssignId(decoded, id);
             }
             catch {
@@ -252,16 +315,36 @@ namespace WorldBuilder.Shared.Lib {
             }
         }
 
-        public bool TrySave<T>(T file, int? iteration = 0) where T : class, IDatRecord, new() {
+        public bool TrySave<T>(T file, int? iteration = 0) where T : class, IDatRecord, new() =>
+            TrySaveCore(file, iteration, null);
+
+        internal bool TrySaveWithTemplate<T>(T file, DatBTreeFile template) where T : class, IDatRecord, new() =>
+            TrySaveCore(file, template.Iteration, template);
+
+        private bool TrySaveCore<T>(T file, int? iteration, DatBTreeFile? template) where T : class, IDatRecord, new() {
             lock (_lock) {
                 if (!_canWrite) return false;
                 if (!DatRecordTable.TryGet(typeof(T), out var info)) {
                     throw new NotImplementedException($"DefaultDatReaderWriter does not currently support {typeof(T)}");
                 }
                 uint id = GetRecordId(file);
-                byte[] bytes = _native.Encode((uint)info.Kind, file);
-                _native.WriteFileBytes(info.Archive, id, bytes, iteration ?? 0);
-                _idCache.Remove(info.Archive);
+                byte[] bytes = file switch {
+                    StringTable table => RetailStringTableCodec.Encode(table),
+                    LayoutDesc layout => LayoutDescBinary.Encode(layout),
+                    _ => _native.Encode((uint)info.Kind, file),
+                };
+                if (file is MotionTable motion && TryGetFileBytesUnlocked(info.Archive, id, out var source) && source != null)
+                    bytes = MotionTableExport.PreserveOrder(source, motion, bytes);
+                // Match the lookup order in TryGet. Do not shadow an existing
+                // high-resolution image with a new copy in client_portal.dat.
+                DatArchive archive = info.Archive;
+                if (ArchivesFor(info).Length > 1 && !ContainsFile(archive, id) && ContainsFile(DatArchive.Highres, id))
+                    archive = DatArchive.Highres;
+                _native.WriteFileBytes(archive, id, bytes, iteration ?? 0);
+                if (template != null) StageTemplate(archive, id, template);
+                RecordWritten?.Invoke(archive, id, bytes);
+                _modified = true;
+                _idCache.Remove(archive);
                 if (IsCachedRecordType(typeof(T))) {
                     InsertRecordCache((typeof(T), id), file);
                 }
@@ -287,10 +370,37 @@ namespace WorldBuilder.Shared.Lib {
 
         public void Dispose() {
             lock (_lock) {
+                if (_disposed) return;
+                _disposed = true;
                 ClearRecordCache();
                 _idCache.Clear();
+                _readOnlyCatalogs.Clear();
+                _native.Dispose();
+                ApplyTemplates();
+                if (_isolatedSource == null) return;
+                // The native API requires canonical names. A renamed file
+                // was isolated for this handle, so commit to its actual path.
+                if (_modified && _canWrite) {
+                    var staged = Path.Combine(DatDirectory, DatDirectoryLayout.RetailFileName(_primaryArchive));
+                    if (File.GetLastWriteTimeUtc(_isolatedSource) != _sourceStamp)
+                        throw new IOException($"Source DAT changed while open. Edits retained in {staged}.");
+                    File.Move(staged, _isolatedSource, overwrite: true);
+                }
+                CleanUpTemporaryArchive();
             }
-            _native.Dispose();
+        }
+
+        private void CleanUpTemporaryArchive() {
+            try {
+                // Native open can create the three missing companion archives
+                // even when given only one renamed DAT in this private folder.
+                foreach (string name in DatProjectModeInfo.RetailDatFiles)
+                    File.Delete(Path.Combine(DatDirectory, name));
+                Directory.Delete(DatDirectory);
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) {
+                Console.WriteLine($"[DAT] Temporary folder retained in {DatDirectory}: {e.Message}");
+            }
         }
 
         private static bool IsCachedRecordType(Type type) =>
@@ -377,6 +487,8 @@ namespace WorldBuilder.Shared.Lib {
                 case VitalTable vitals: vitals.Id = id; break;
                 case CharGen chargen: chargen.Id = id; break;
                 case Region region: region.Id = id; break;
+                case Animation animation: animation.Id = id; break;
+                case MotionTable motionTable: motionTable.Id = id; break;
                 case SpellTable: break;
                 case SpellComponentTable: break;
             }
@@ -387,6 +499,8 @@ namespace WorldBuilder.Shared.Lib {
             LandBlockInfo lbi => lbi.Id,
             EnvCell cell => cell.Id,
             Setup setup => setup.Id,
+            Animation animation => animation.Id,
+            MotionTable motionTable => motionTable.Id,
             Scene scene => scene.Id,
             Palette pal => pal.Id,
             SurfaceTexture st => st.Id,

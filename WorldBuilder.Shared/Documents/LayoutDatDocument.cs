@@ -1,6 +1,7 @@
 using Acme.Dat;
 using MemoryPack;
 using Microsoft.Extensions.Logging;
+using WorldBuilder.Shared.Lib;
 
 namespace WorldBuilder.Shared.Documents {
 
@@ -29,18 +30,18 @@ namespace WorldBuilder.Shared.Documents {
 
         public void SetLayout(uint layoutId, LayoutDesc layout) {
             layout.Id = layoutId;
-            _objectCache[layoutId] = layout;
             try {
                 _data.Entries[layoutId] = new LayoutDatEntry {
                     TypeName = nameof(LayoutDesc),
-                    Data = AethDatNative.EncodeStatic((uint)DatKind.LayoutDesc, layout),
+                    Data = LayoutDescBinary.Encode(layout),
                 };
             }
             catch (Exception ex) {
                 _logger.LogError(ex, "[LayoutDatDoc] Failed to pack layout 0x{Id:X8}", layoutId);
-                _data.Entries[layoutId] = new LayoutDatEntry { TypeName = nameof(LayoutDesc), Data = [] };
+                throw new InvalidDataException($"Cannot pack layout 0x{layoutId:X8}.", ex);
             }
 
+            _objectCache[layoutId] = layout;
             MarkDirty();
             OnUpdate(new BaseDocumentEvent());
         }
@@ -53,7 +54,7 @@ namespace WorldBuilder.Shared.Documents {
 
             if (_data.Entries.TryGetValue(layoutId, out var entry) && entry.Data.Length > 0) {
                 try {
-                    layout = AethDatNative.DecodeStatic<LayoutDesc>((uint)DatKind.LayoutDesc, entry.Data);
+                    layout = LayoutDescBinary.Decode(entry.Data);
                     layout.Id = layoutId;
                     _objectCache[layoutId] = layout;
                     return true;
@@ -91,10 +92,8 @@ namespace WorldBuilder.Shared.Documents {
                 return true;
             }
             catch (MemoryPackSerializationException) {
-                _logger.LogWarning("[LayoutDatDoc] Cache schema mismatch; resetting layout overrides");
-                _data = new();
-                _objectCache.Clear();
-                return true;
+                _logger.LogError("[LayoutDatDoc] Cannot read layout overrides.");
+                return false;
             }
         }
 
@@ -109,7 +108,7 @@ namespace WorldBuilder.Shared.Documents {
 
                 if (!saved && entry.Data.Length > 0) {
                     try {
-                        var obj = AethDatNative.DecodeStatic<LayoutDesc>((uint)DatKind.LayoutDesc, entry.Data);
+                        var obj = LayoutDescBinary.Decode(entry.Data);
                         obj.Id = layoutId;
                         saved = datwriter.TrySave(obj, iteration);
                     }
@@ -121,6 +120,7 @@ namespace WorldBuilder.Shared.Documents {
                 if (saved) {
                     _logger.LogInformation("[LayoutDatDoc] Exported layout 0x{Id:X8}", layoutId);
                 }
+                else throw new InvalidDataException($"Cannot export layout 0x{layoutId:X8}.");
             }
 
             ClearDirty();
@@ -133,10 +133,10 @@ namespace WorldBuilder.Shared.Documents {
                 if (!_data.Entries.TryGetValue(layoutId, out var entry)) continue;
                 try {
                     live.Id = layoutId;
-                    entry.Data = AethDatNative.EncodeStatic((uint)DatKind.LayoutDesc, live);
+                    entry.Data = LayoutDescBinary.Encode(live);
                 }
                 catch (Exception ex) {
-                    _logger.LogError(ex, "[LayoutDatDoc] Re-pack failed for 0x{Id:X8}", layoutId);
+                    throw new InvalidDataException($"Cannot re-pack layout 0x{layoutId:X8}.", ex);
                 }
             }
         }

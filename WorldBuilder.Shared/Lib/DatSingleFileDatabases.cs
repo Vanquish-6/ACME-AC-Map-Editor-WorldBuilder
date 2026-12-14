@@ -3,7 +3,10 @@ using Acme.Dat;
 namespace WorldBuilder.Shared.Lib;
 
 public static class DatDirectoryLayout {
-    public static string Isolate(string path, string retailFileName) {
+    public static string Isolate(string path, string retailFileName) => Isolate(path, retailFileName, out _);
+
+    internal static string Isolate(string path, string retailFileName, out bool temporary) {
+        temporary = false;
         ArgumentException.ThrowIfNullOrWhiteSpace(path);
         if (Directory.Exists(path)) {
             return Path.GetFullPath(path);
@@ -21,7 +24,8 @@ public static class DatDirectoryLayout {
 
         string dir = Path.Combine(Path.GetTempPath(), "acme-dat-open-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dir);
-        File.Copy(full, Path.Combine(dir, retailFileName), overwrite: true);
+        File.Copy(full, Path.Combine(dir, retailFileName));
+        temporary = true;
         return dir;
     }
 
@@ -45,18 +49,18 @@ public static class DatDirectoryLayout {
 
 public class CellDatabase : DefaultDatReaderWriter {
     public CellDatabase(string path, DatAccessType accessType)
-        : base(DatDirectoryLayout.Isolate(path, DatDirectoryLayout.RetailFileName(DatArchive.Cell)), accessType, DatArchive.Cell) {
+        : base(path, accessType, DatArchive.Cell) {
     }
 }
 
 public class LocalDatabase : DefaultDatReaderWriter {
     public LocalDatabase(string path, DatAccessType accessType)
-        : base(DatDirectoryLayout.Isolate(path, DatDirectoryLayout.RetailFileName(DatArchive.Local)), accessType, DatArchive.Local) {
+        : base(path, accessType, DatArchive.Local) {
     }
 }
 
 public class PortalDatabase : DefaultDatReaderWriter {
     public PortalDatabase(string path, DatAccessType accessType)
-        : base(DatDirectoryLayout.Isolate(path, DatDirectoryLayout.RetailFileName(DatArchive.Portal)), accessType, DatArchive.Portal) {
+        : base(path, accessType, DatArchive.Portal) {
     }
 }

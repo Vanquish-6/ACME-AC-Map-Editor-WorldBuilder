@@ -21,6 +21,7 @@ public sealed class ObjPartMesh {
     public bool Deduplicated { get; set; }
     public bool HadNormals { get; set; }
     public bool HadUvs { get; set; }
+    public int GeneratedUvCount { get; set; }
 
     public int TriangleCount => Positions.Count / 3;
 
@@ -48,7 +49,7 @@ public enum ObjUpAxis {
 
 /// <summary>
 /// Wavefront OBJ reader for one body part. Faces are triangulated. Vertices stay
-/// as triangle soup unless <paramref name="deduplicate"/> is set. Index forms
+/// expanded until the GfxObj is built, preserving per-corner attributes. Index forms
 /// <c>v</c>, <c>v/vt</c>, <c>v//vn</c>, and <c>v/vt/vn</c> are accepted.
 /// </summary>
 public static class ObjPartImport {
@@ -69,15 +70,22 @@ public static class ObjPartImport {
         bool useSurface = false;
         int currentGroup = -1;
         int currentMaterial = -1;
-        bool groupFiltered = false;
-        bool acceptGroup = true;
+        int objectPartGroup = -1;
+        bool hasPartMarkers = false;
+        int smoothingGroup = 1;
+        var smooth = new Dictionary<(int Group, int Vertex), Vector3>();
+        var toSmooth = new List<(int Index, (int Group, int Vertex) Key)>();
+        var missingUvs = new List<int>();
         int sourceTriangles = 0;
         bool usedNormals = false;
         bool usedUvs = false;
 
-        foreach (var raw in text.Split('\n')) {
-            var line = raw.Trim();
-            if (line.Length == 0 || line[0] == '#')
+        using var reader = new StringReader(text);
+        int lineNumber = 0;
+        while (reader.ReadLine() is string raw) {
+            lineNumber++;
+            var line = CleanLine(raw);
+            if (line.Length == 0)
                 continue;
             if (line.StartsWith("g ", StringComparison.Ordinal) || line.StartsWith("o ", StringComparison.Ordinal)
                 || line == "g" || line == "o") {
@@ -87,48 +95,52 @@ public static class ObjPartImport {
                     currentGroup = groupNames.Count;
                     groupNames.Add(name);
                 }
-                if (partIndex.HasValue && name.Contains("_part", StringComparison.Ordinal)) {
-                    groupFiltered = true;
-                    acceptGroup = GroupMatchesPart(name, partIndex.Value);
-                }
+                // Some exporters split each object into material groups. An unmarked
+                // subgroup still belongs to the enclosing ACME part.
+                bool marked = TryPartIndexFromMarker(name, out _);
+                hasPartMarkers |= marked;
+                if (line[0] == 'o') objectPartGroup = marked ? currentGroup : -1;
+                else if (!marked && objectPartGroup >= 0) currentGroup = objectPartGroup;
                 continue;
             }
-            if (!acceptGroup && groupFiltered && line.StartsWith("f ", StringComparison.Ordinal))
+            if (line.StartsWith("s ", StringComparison.Ordinal)) {
+                var token = line[2..].Trim();
+                smoothingGroup = token == "on" ? 1 :
+                    int.TryParse(token, NumberStyles.None, CultureInfo.InvariantCulture, out int group) ? group : 0;
                 continue;
+            }
             if (line.StartsWith("mtllib ", StringComparison.Ordinal)) {
                 var library = line[7..].Trim();
                 if (library.Length > 0 && !libraries.Contains(library))
                     libraries.Add(library);
                 continue;
             }
-            if (line.StartsWith("usemtl", StringComparison.Ordinal)) {
+            if (line == "usemtl" || line.StartsWith("usemtl ", StringComparison.Ordinal)) {
                 var material = line.Length > 6 ? line[6..].Trim() : "";
                 currentMaterial = materialNames.IndexOf(material);
                 if (currentMaterial < 0) {
                     currentMaterial = materialNames.Count;
                     materialNames.Add(material);
                 }
-                if (TryParseSurface(material, out uint surface)) {
-                    currentSurface = surface;
-                    useSurface = true;
-                }
+                currentSurface = TryParseSurface(material, out uint surface) && surface >> 24 == 8 ? surface : 0;
+                useSurface |= currentSurface != 0;
                 continue;
             }
             if (line.StartsWith("v ", StringComparison.Ordinal)) {
                 if (!TryVec3(line, out var position, out error))
-                    return false;
+                    return Fail(lineNumber, error, out error);
                 positions.Add(position);
                 continue;
             }
             if (line.StartsWith("vn ", StringComparison.Ordinal)) {
                 if (!TryVec3(line, out var normal, out error))
-                    return false;
+                    return Fail(lineNumber, error, out error);
                 normals.Add(normal);
                 continue;
             }
             if (line.StartsWith("vt ", StringComparison.Ordinal)) {
                 if (!TryVec2(line, out var uv, out error))
-                    return false;
+                    return Fail(lineNumber, error, out error);
                 uvs.Add(uv);
                 continue;
             }
@@ -139,32 +151,56 @@ public static class ObjPartImport {
             var face = new List<(int V, int Vt, int Vn)>();
             for (int i = 1; i < tokens.Length; i++) {
                 if (!TryFaceIndex(tokens[i], positions.Count, uvs.Count, normals.Count, out var corner, out error))
-                    return false;
+                    return Fail(lineNumber, error, out error);
                 face.Add(corner);
             }
             if (face.Count < 3) {
-                error = "OBJ face has fewer than 3 vertices.";
-                return false;
+                return Fail(lineNumber, "Face has fewer than 3 vertices.", out error);
             }
-            var faceNormal = FaceNormal(positions, face);
-            for (int fan = 2; fan < face.Count; fan++) {
-                AddCorner(face[0], faceNormal);
-                AddCorner(face[fan - 1], faceNormal);
-                AddCorner(face[fan], faceNormal);
+            if (!ObjTriangulation.TryTriangulate(positions, face, out var triangles, out error))
+                return Fail(lineNumber, error, out error);
+            foreach (var (a, b, c, normal) in triangles) {
+                AddCorner(face[a], normal);
+                AddCorner(face[b], normal);
+                AddCorner(face[c], normal);
                 sourceTriangles++;
             }
         }
 
+        foreach (var (index, key) in toSmooth) {
+            Vector3 sum = smooth[key];
+            if (sum.LengthSquared() > 1e-12f)
+                corners[index] = corners[index] with { N = Vector3.Normalize(sum) };
+        }
+        if (missingUvs.Count > 0) {
+            // Only project missing corners. Explicit (0,0) UVs are meaningful.
+            var min = new Vector3(float.MaxValue);
+            var max = new Vector3(float.MinValue);
+            foreach (var corner in corners) {
+                min = Vector3.Min(min, corner.P);
+                max = Vector3.Max(max, corner.P);
+            }
+            var span = max - min;
+            var axes = new[] { 0, 1, 2 }.OrderByDescending(axis => span[axis]).ToArray();
+            float Project(Vector3 p, int axis) => span[axis] > 0 ? (p[axis] - min[axis]) / span[axis] : 0;
+            foreach (int index in missingUvs) {
+                var p = corners[index].P;
+                corners[index] = corners[index] with { Uv = new Vector2(Project(p, axes[0]), Project(p, axes[1])) };
+            }
+        }
+        if (partIndex.HasValue && hasPartMarkers) {
+            corners.RemoveAll(corner => corner.Group < 0 ||
+                !TryPartIndexFromMarker(groupNames[corner.Group], out int part) || part != partIndex.Value);
+            sourceTriangles = corners.Count / 3;
+            if (corners.Count == 0) {
+                error = $"This assembled OBJ has no faces for part {partIndex}. Select a matching part or import the whole monster.";
+                return false;
+            }
+        }
         if (corners.Count == 0) {
             error = "OBJ has no faces.";
             return false;
         }
-
-        if (!usedNormals)
-            SmoothNormals(corners);
-
-        if (deduplicate)
-            corners = Deduplicate(corners);
 
         var surfaces = new List<uint>();
         var surfaceLookup = new Dictionary<uint, int>();
@@ -173,6 +209,7 @@ public static class ObjPartImport {
             Deduplicated = deduplicate,
             HadNormals = usedNormals,
             HadUvs = usedUvs,
+            GeneratedUvCount = missingUvs.Count,
         };
         mesh.GroupNames.AddRange(groupNames);
         mesh.MaterialNames.AddRange(materialNames);
@@ -198,20 +235,36 @@ public static class ObjPartImport {
         void AddCorner((int V, int Vt, int Vn) corner, Vector3 faceNormal) {
             var position = positions[corner.V];
             Vector3 normal;
-            if (corner.Vn >= 0 && corner.Vn < normals.Count) {
-                normal = normals[corner.Vn];
+            if (corner.Vn >= 0 && normals[corner.Vn].LengthSquared() is > 0 and < float.PositiveInfinity) {
+                normal = Vector3.Normalize(normals[corner.Vn]);
                 usedNormals = true;
             }
             else {
                 normal = faceNormal;
+                if (smoothingGroup > 0) {
+                    var key = (smoothingGroup, corner.V);
+                    smooth[key] = smooth.GetValueOrDefault(key) + normal;
+                    toSmooth.Add((corners.Count, key));
+                }
             }
             var uv = Vector2.Zero;
             if (corner.Vt >= 0 && corner.Vt < uvs.Count) {
                 uv = uvs[corner.Vt];
                 usedUvs = true;
             }
+            else missingUvs.Add(corners.Count);
             corners.Add((position, normal, uv, currentSurface, currentGroup, currentMaterial));
         }
+    }
+
+    static bool Fail(int line, string? message, out string? error) {
+        error = $"OBJ line {line}: {message}";
+        return false;
+    }
+
+    static string CleanLine(string raw) {
+        int comment = raw.IndexOf('#');
+        return (comment < 0 ? raw : raw[..comment]).TrimStart('\uFEFF').Trim().Replace('\t', ' ');
     }
 
     /// <summary>
@@ -222,13 +275,13 @@ public static class ObjPartImport {
         var libraries = new List<string>();
         var materials = new List<string>();
         foreach (var raw in text.Split('\n')) {
-            var line = raw.Trim();
+            var line = CleanLine(raw);
             if (line.StartsWith("mtllib ", StringComparison.Ordinal)) {
                 var library = line[7..].Trim();
                 if (library.Length > 0 && !libraries.Contains(library))
                     libraries.Add(library);
             }
-            else if (line.StartsWith("usemtl", StringComparison.Ordinal)) {
+            else if (line == "usemtl" || line.StartsWith("usemtl ", StringComparison.Ordinal)) {
                 var material = line.Length > 6 ? line[6..].Trim() : "";
                 if (!materials.Contains(material))
                     materials.Add(material);
@@ -259,7 +312,7 @@ public static class ObjPartImport {
                 any = true;
                 continue;
             }
-            if (mesh.Surfaces.Count > 0 && i < mesh.SurfaceIndices.Count) {
+            if (mesh.Surfaces.Count > 0 && i < mesh.SurfaceIndices.Count && mesh.Surfaces[mesh.SurfaceIndices[i]] != 0) {
                 perCorner[i] = mesh.Surfaces[mesh.SurfaceIndices[i]];
                 any = true;
                 continue;
@@ -299,43 +352,6 @@ public static class ObjPartImport {
     }
 
     /// <summary>
-    /// Files without <c>vn</c> get one normal per face, which makes every corner unique and
-    /// looks faceted. Average the face normals at each shared position so organic models
-    /// shade smoothly and welding can share vertices.
-    /// </summary>
-    static void SmoothNormals(List<(Vector3 P, Vector3 N, Vector2 Uv, uint Surface, int Group, int Material)> corners) {
-        var sums = new Dictionary<(int, int, int), Vector3>();
-        foreach (var corner in corners) {
-            var key = Key(corner.P);
-            sums[key] = sums.GetValueOrDefault(key) + corner.N;
-        }
-        for (int i = 0; i < corners.Count; i++) {
-            var corner = corners[i];
-            var sum = sums[Key(corner.P)];
-            float length = sum.Length();
-            if (length > 1e-6f)
-                corners[i] = corner with { N = sum / length };
-        }
-
-        static (int, int, int) Key(Vector3 p) =>
-            ((int)MathF.Round(p.X * 10000f), (int)MathF.Round(p.Y * 10000f), (int)MathF.Round(p.Z * 10000f));
-    }
-
-    static Vector3 FaceNormal(List<Vector3> positions, List<(int V, int Vt, int Vn)> face) {
-        // Newell's method handles concave and non-planar polygons better than one cross product.
-        var normal = Vector3.Zero;
-        for (int i = 0; i < face.Count; i++) {
-            var a = positions[face[i].V];
-            var b = positions[face[(i + 1) % face.Count].V];
-            normal.X += (a.Y - b.Y) * (a.Z + b.Z);
-            normal.Y += (a.Z - b.Z) * (a.X + b.X);
-            normal.Z += (a.X - b.X) * (a.Y + b.Y);
-        }
-        float length = normal.Length();
-        return length > 1e-12f ? normal / length : Vector3.UnitZ;
-    }
-
-    /// <summary>
     /// Rewrites a Y-up file (Blender, Maya, most downloads) into Asheron's Call Z-up.
     /// File X stays X, file Y becomes Z, and file -Z becomes Y so the model still faces forward.
     /// </summary>
@@ -349,6 +365,16 @@ public static class ObjPartImport {
     }
 
     static Vector3 YUpToZUp(Vector3 v) => new(v.X, -v.Z, v.Y);
+
+    /// <summary>
+    /// Textured ACME packages keep Z-up positions but use standard OBJ,
+    /// bottom-origin texture V. Earlier geometry-only ACME exports retain
+    /// native top-origin V, so the convention cannot be inferred from the axis.
+    /// </summary>
+    public static bool UsesBottomOriginTextureV(string text) =>
+        text.Split('\n').Any(line => line.Trim().Equals(
+            "# ACME texture V: bottom-origin", StringComparison.OrdinalIgnoreCase)
+            || line.Trim().Equals("# WorldBuilder generated photo model (Z up)", StringComparison.OrdinalIgnoreCase));
 
     /// <summary>
     /// Guesses the file's up axis. ACME exports (header comment or <c>_partN</c> groups,
@@ -402,7 +428,9 @@ public static class ObjPartImport {
         var (min, max) = mesh.Bounds();
         var size = max - min;
         var targetSize = targetMax - targetMin;
-        float sourceHeight = MathF.Max(size.Z, 1e-6f);
+        // A horizontal mesh has no height. Fit its longest extent instead
+        // of magnifying it by a million and overflowing the creature bounds.
+        float sourceHeight = size.Z > 1e-6f ? size.Z : MathF.Max(size.X, size.Y);
         float targetHeight = targetSize.Z > 1e-4f ? targetSize.Z : MathF.Max(targetSize.X, MathF.Max(targetSize.Y, 1f));
         float scale = targetHeight / sourceHeight;
         var sourceCenter = (min + max) * 0.5f;
@@ -440,23 +468,14 @@ public static class ObjPartImport {
     public static void ConvertAssembledToLocal(ObjPartMesh mesh, Matrix4x4 localToSetup) {
         if (!Matrix4x4.Invert(localToSetup, out var setupToLocal))
             throw new InvalidOperationException("The part placement transform cannot be inverted.");
+        var normalMatrix = Matrix4x4.Transpose(localToSetup);
         for (int i = 0; i < mesh.Positions.Count; i++) {
             mesh.Positions[i] = Vector3.Transform(mesh.Positions[i], setupToLocal);
-            var normal = Vector3.TransformNormal(mesh.Normals[i], setupToLocal);
+            var normal = Vector3.TransformNormal(mesh.Normals[i], normalMatrix);
             float length = normal.Length();
             mesh.Normals[i] = length > 1e-8f ? normal / length : Vector3.UnitZ;
         }
     }
-
-    static List<(Vector3 P, Vector3 N, Vector2 Uv, uint Surface, int Group, int Material)> Deduplicate(
-        List<(Vector3 P, Vector3 N, Vector2 Uv, uint Surface, int Group, int Material)> corners) {
-        // Welding is explicit. The returned list is still expanded per triangle so the
-        // GfxObj builder can choose shared indices from identical corners.
-        return corners;
-    }
-
-    static bool GroupMatchesPart(string group, int partIndex) =>
-        TryPartIndexFromMarker(group, out int index) ? index == partIndex : true;
 
     /// <summary>Reads N from names like <c>setup_02000034_part7_0x0100ABCD</c>.</summary>
     public static bool TryPartIndexFromMarker(string group, out int partIndex) {
@@ -523,6 +542,10 @@ public static class ObjPartImport {
         corner = default;
         error = null;
         var parts = token.Split('/');
+        if (parts.Length > 3) {
+            error = $"Invalid face corner '{token}'. Use v/vt/vn.";
+            return false;
+        }
         if (!TryResolve(parts[0], positionCount, out int vertex)) {
             error = $"OBJ face vertex index '{parts[0]}' is outside 1..{positionCount}.";
             return false;
@@ -560,7 +583,8 @@ public static class ObjPartImport {
         if (parts.Length < 4
             || !float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float x)
             || !float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float y)
-            || !float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out float z)) {
+            || !float.TryParse(parts[3], NumberStyles.Float, CultureInfo.InvariantCulture, out float z)
+            || !float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(z)) {
             error = $"Could not parse OBJ vector '{line}'.";
             return false;
         }
@@ -574,7 +598,8 @@ public static class ObjPartImport {
         var parts = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length < 3
             || !float.TryParse(parts[1], NumberStyles.Float, CultureInfo.InvariantCulture, out float x)
-            || !float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float y)) {
+            || !float.TryParse(parts[2], NumberStyles.Float, CultureInfo.InvariantCulture, out float y)
+            || !float.IsFinite(x) || !float.IsFinite(y)) {
             error = $"Could not parse OBJ texture coordinate '{line}'.";
             return false;
         }

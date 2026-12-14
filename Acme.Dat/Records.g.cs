@@ -110,6 +110,84 @@ public sealed partial class Frame : IDatRecord {
 }
 
 [MessagePackObject]
+public sealed partial class AnimationHook : IDatRecord {
+    [Key("hook_type")] public uint HookType { get; set; }
+    [Key("direction")] public uint Direction { get; set; }
+    [Key("payload")] public byte[] Payload { get; set; } = [];
+    public void AfterDeserialize() => DatRecordMaps.AfterDeserialize(this);
+    public void BeforeSerialize() => DatRecordMaps.BeforeSerialize(this);
+}
+
+[MessagePackObject]
+public sealed partial class AnimationPartFrame : IDatRecord {
+    [Key("frames")] public List<Frame> Frames { get; set; } = [];
+    [Key("hooks")] public List<AnimationHook> Hooks { get; set; } = [];
+    public void AfterDeserialize() => DatRecordMaps.AfterDeserialize(this);
+    public void BeforeSerialize() => DatRecordMaps.BeforeSerialize(this);
+}
+
+[MessagePackObject]
+public sealed partial class Animation : IDatRecord {
+    [Key("id")] public uint Id { get; set; }
+    [Key("flags")] public uint Flags { get; set; }
+    [Key("num_parts")] public uint NumParts { get; set; }
+    [Key("num_frames")] public uint NumFrames { get; set; }
+    [Key("pos_frames")] public List<Frame> PosFrames { get; set; } = [];
+    [Key("part_frames")] public List<AnimationPartFrame> PartFrames { get; set; } = [];
+    public void AfterDeserialize() => DatRecordMaps.AfterDeserialize(this);
+    public void BeforeSerialize() => DatRecordMaps.BeforeSerialize(this);
+}
+
+[MessagePackObject]
+public sealed partial class AnimData : IDatRecord {
+    [Key("anim_id")] public uint AnimId { get; set; }
+    [Key("low_frame")] public int LowFrame { get; set; }
+    [Key("high_frame")] public int HighFrame { get; set; }
+    [Key("framerate")] public float Framerate { get; set; }
+    public void AfterDeserialize() => DatRecordMaps.AfterDeserialize(this);
+    public void BeforeSerialize() => DatRecordMaps.BeforeSerialize(this);
+}
+
+[MessagePackObject]
+public sealed partial class MotionData : IDatRecord {
+    [Key("bitfield")] public byte Bitfield { get; set; }
+    [Key("physics_flags")] public byte PhysicsFlags { get; set; }
+    [Key("anims")] public List<AnimData> Anims { get; set; } = [];
+    [Key("velocity")] public float[] Velocity { get; set; } = [];
+    [Key("omega")] public float[] Omega { get; set; } = [];
+    public void AfterDeserialize() => DatRecordMaps.AfterDeserialize(this);
+    public void BeforeSerialize() => DatRecordMaps.BeforeSerialize(this);
+}
+
+[MessagePackObject]
+public sealed partial class MotionLinkTarget : IDatRecord {
+    [Key("key")] public uint Key { get; set; }
+    [Key("data")] public MotionData Data { get; set; } = new();
+    public void AfterDeserialize() => DatRecordMaps.AfterDeserialize(this);
+    public void BeforeSerialize() => DatRecordMaps.BeforeSerialize(this);
+}
+
+[MessagePackObject]
+public sealed partial class MotionLink : IDatRecord {
+    [Key("key")] public uint Key { get; set; }
+    [Key("targets")] public List<MotionLinkTarget> Targets { get; set; } = [];
+    public void AfterDeserialize() => DatRecordMaps.AfterDeserialize(this);
+    public void BeforeSerialize() => DatRecordMaps.BeforeSerialize(this);
+}
+
+[MessagePackObject]
+public sealed partial class MotionTable : IDatRecord {
+    [Key("id")] public uint Id { get; set; }
+    [Key("default_style")] public uint DefaultStyle { get; set; }
+    [Key("style_defaults")] public List<MapEntry<uint, uint>> StyleDefaultsEntries { get; set; } = [];
+    [Key("cycles")] public List<MapEntry<uint, MotionData>> CyclesEntries { get; set; } = [];
+    [Key("modifiers")] public List<MapEntry<uint, MotionData>> ModifiersEntries { get; set; } = [];
+    [Key("links")] public List<MotionLink> Links { get; set; } = [];
+    public void AfterDeserialize() => DatRecordMaps.AfterDeserialize(this);
+    public void BeforeSerialize() => DatRecordMaps.BeforeSerialize(this);
+}
+
+[MessagePackObject]
 public sealed partial class SetupLocation : IDatRecord {
     [Key("part_id")] public uint PartId { get; set; }
     [Key("frame")] public Frame Frame { get; set; } = new();

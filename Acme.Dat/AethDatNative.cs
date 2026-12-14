@@ -131,7 +131,13 @@ public sealed class AethDatNative : IDisposable {
     }
 
     public void SetIteration(DatArchive archive, int iteration) {
-        var bytes = BitConverter.GetBytes(iteration);
+        // All four EOR archives use a version-one iteration list. A lone
+        // integer is readable by GetIteration but is not a client record.
+        TryGetFileBytes(archive, DatRecordTable.IterationId, out var previous);
+        var bytes = previous is { Length: >= 12 } ? previous : new byte[12];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes, iteration);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(4), unchecked(-iteration));
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(bytes.AsSpan(8), 1);
         WriteFileBytes(archive, DatRecordTable.IterationId, bytes, iteration);
     }
 
@@ -179,6 +185,10 @@ public sealed class AethDatNative : IDisposable {
 
     private static byte[] Transcode(uint kind, byte[] bytes, bool encode) {
         ArgumentNullException.ThrowIfNull(bytes);
+        // ABI 2 uses an incompatible header for the local string tables.
+        // Decoding retail bytes can terminate the process before returning an error.
+        if (kind == (uint)DatKind.StringTable)
+            throw new NotSupportedException("Use the editor's retail string table codec for local DAT records.");
         CheckVersion();
         int status = encode
             ? Native.Encode(kind, bytes, checked((uint)bytes.Length), out var ptr, out uint length)

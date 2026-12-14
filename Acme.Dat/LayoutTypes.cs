@@ -10,11 +10,12 @@ public enum UIStateId : uint {
 [Flags]
 public enum IncorporationFlags : uint {
     None = 0,
-    X = 0x1,
-    Y = 0x2,
-    Width = 0x4,
-    Height = 0x8,
-    ZLevel = 0x10,
+    PassToChildren = 0x1,
+    X = 0x2,
+    Y = 0x4,
+    Width = 0x8,
+    Height = 0x10,
+    ZLevel = 0x20,
 }
 
 public enum MediaType {

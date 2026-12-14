@@ -631,5 +631,86 @@ namespace WorldBuilder.Shared.Lib {
             _solidField?.SetValue(node, value);
 
         internal static void SetPhysicsSolid(PhysicsBSPNode node, int value) => SetSolid(node, value);
+
+        // ──────────────────────────────────────────────────────────────────────
+        // Dark Majesty collision tree
+        // ──────────────────────────────────────────────────────────────────────
+
+        const int DmCollisionLeafPolygons = 24;
+        const int DmCollisionMaxDepth = 24;
+
+        /// <summary>
+        /// Builds a complete DM physics BSP over every physics polygon. Shipped DM
+        /// collision uses only two-child BPnN branches; every polygon that
+        /// straddles or lies on a splitting plane is referenced on both sides so
+        /// no sphere query can miss it. Leaves are non-solid: the meshes are not
+        /// proven closed, and polygon tests still stop movement.
+        /// </summary>
+        public static PhysicsBSPNode BuildDmCollisionTree(
+            Dictionary<ushort, Polygon> polys,
+            Dictionary<ushort, SWVertex> verts) {
+            var keys = polys.Keys.OrderBy(id => id).ToList();
+            var planes = BuildPlanes(polys, verts);
+            int leafIdx = 0;
+            return BuildDmCollision(keys, planes, polys, verts, ref leafIdx, 0);
+        }
+
+        static PhysicsBSPNode BuildDmCollision(
+            List<ushort> keys,
+            Dictionary<ushort, Plane> planes,
+            Dictionary<ushort, Polygon> polys,
+            Dictionary<ushort, SWVertex> verts,
+            ref int leafIdx,
+            int depth) {
+            if (keys.Count <= DmCollisionLeafPolygons || depth >= DmCollisionMaxDepth)
+                return PhysicsLeaf(keys, polys, verts, leafIdx++, solid: false);
+
+            Plane? bestPlane = null;
+            List<ushort>? bestFront = null, bestBack = null;
+            int bestScore = int.MaxValue;
+            int step = Math.Max(1, keys.Count / 32);
+            for (int i = 0; i < keys.Count; i += step) {
+                if (!planes.TryGetValue(keys[i], out var plane)) continue;
+                var front = new List<ushort>();
+                var back = new List<ushort>();
+                foreach (var k in keys) {
+                    var (f, b) = DmSides(polys[k], plane, verts);
+                    if (f) front.Add(k);
+                    if (b) back.Add(k);
+                }
+                if (front.Count >= keys.Count || back.Count >= keys.Count) continue;
+                int score = Math.Max(front.Count, back.Count) * 2 + (front.Count + back.Count - keys.Count);
+                if (score < bestScore) {
+                    bestScore = score;
+                    bestPlane = plane;
+                    bestFront = front;
+                    bestBack = back;
+                }
+            }
+            if (bestPlane == null)
+                return PhysicsLeaf(keys, polys, verts, leafIdx++, solid: false);
+
+            return new PhysicsBSPNode {
+                Type = BSPNodeType.BPnN,
+                SplittingPlane = bestPlane.Value,
+                LeafIndex = -1,
+                BoundingSphere = BoundingSphere(keys, polys, verts),
+                Polygons = new List<ushort>(),
+                PosNode = BuildDmCollision(bestFront!, planes, polys, verts, ref leafIdx, depth + 1),
+                NegNode = BuildDmCollision(bestBack!, planes, polys, verts, ref leafIdx, depth + 1),
+            };
+        }
+
+        static (bool Front, bool Back) DmSides(Polygon poly, Plane plane, Dictionary<ushort, SWVertex> verts) {
+            bool front = false, back = false;
+            foreach (var raw in poly.VertexIds) {
+                if (!verts.TryGetValue((ushort)raw, out var v)) continue;
+                float d = Vector3.Dot(plane.Normal, v.Origin) + plane.D;
+                if (d > PlaneEpsilon) front = true;
+                else if (d < -PlaneEpsilon) back = true;
+            }
+            if (!front && !back) return (true, true);
+            return (front, back);
+        }
     }
 }

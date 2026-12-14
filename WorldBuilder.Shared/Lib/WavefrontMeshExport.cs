@@ -1,4 +1,5 @@
 using Acme.Dat;
+using WorldBuilder.Shared.Lib.MonsterBuilder;
 using System.Globalization;
 using System.IO;
 using System.Numerics;
@@ -12,16 +13,6 @@ namespace WorldBuilder.Shared.Lib {
     public static class WavefrontMeshExport {
 
         static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
-
-        static AnimationFrame? GetDefaultPlacementFrame(Setup setup) {
-            if (setup.PlacementFrames.TryGetValue(Placement.Resting, out var resting))
-                return resting;
-            if (setup.PlacementFrames.TryGetValue(Placement.Default, out var def))
-                return def;
-            foreach (var kvp in setup.PlacementFrames)
-                return kvp.Value;
-            return null;
-        }
 
         /// <summary>
         /// Writes one GfxObj: all renderable faces (positive and negative surfaces), fan-triangulated.
@@ -44,7 +35,6 @@ namespace WorldBuilder.Shared.Lib {
         public static void WriteSetupParts(Setup setup, Func<uint, GfxObj?> getGfx, TextWriter w) {
             w.WriteLine("# AC Setup → Wavefront OBJ (WorldBuilder)");
             w.WriteLine($"# Setup 0x{setup.Id:X8}");
-            var placementFrame = GetDefaultPlacementFrame(setup);
             int nextObjIndex = 1;
             for (int pi = 0; pi < setup.Parts.Count; pi++) {
                 uint partId = setup.Parts[pi];
@@ -54,13 +44,7 @@ namespace WorldBuilder.Shared.Lib {
                     continue;
                 }
 
-                var transform = Matrix4x4.Identity;
-                if (placementFrame?.Frames != null && pi < placementFrame.Frames.Count) {
-                    var fr = placementFrame.Frames[pi];
-                    transform = Matrix4x4.CreateFromQuaternion(fr.Orientation)
-                        * Matrix4x4.CreateTranslation(fr.Origin);
-                }
-
+                var transform = SetupAssembly.LocalToSetup(setup, pi);
                 w.WriteLine($"g setup_{setup.Id:X8}_part{pi}_0x{partId:X8}");
                 TriangulateFaces(gfx, transform, out var positions, out var normals, out var uvs, out var surfaceRanges);
                 nextObjIndex = WriteVerticesAndFaces(w, positions, normals, uvs, nextObjIndex, surfaceRanges);
@@ -77,43 +61,11 @@ namespace WorldBuilder.Shared.Lib {
                 return false;
             }
 
-            w.WriteLine("# AC Setup → Wavefront OBJ (WorldBuilder)");
-            w.WriteLine($"# Setup 0x{setupId:X8}");
-            var placementFrame = GetDefaultPlacementFrame(setup);
-
-            int nextObjIndex = 1;
-            for (int pi = 0; pi < setup.Parts.Count; pi++) {
-                uint partId = setup.Parts[pi];
-                if (!dats.TryGet<GfxObj>(partId, out var gfx) || gfx == null) {
-                    w.WriteLine($"# skip part {pi}: GfxObj 0x{partId:X8} missing");
-                    continue;
-                }
-
-                var transform = Matrix4x4.Identity;
-                if (placementFrame?.Frames != null && pi < placementFrame.Frames.Count) {
-                    var fr = placementFrame.Frames[pi];
-                    transform = Matrix4x4.CreateFromQuaternion(fr.Orientation)
-                        * Matrix4x4.CreateTranslation(fr.Origin);
-                }
-
-                w.WriteLine($"g setup_{setupId:X8}_part{pi}_0x{partId:X8}");
-                TriangulateFaces(gfx, transform, out var positions, out var normals, out var uvs, out var surfaceRanges);
-                nextObjIndex = WriteVerticesAndFaces(w, positions, normals, uvs, nextObjIndex, surfaceRanges);
-            }
-
+            WriteSetupParts(setup, id => dats.TryGet<GfxObj>(id, out var mesh) ? mesh : null, w);
             return true;
         }
 
-        /// <summary>
-        /// Triangulates all renderable faces from a GfxObj, grouped by surface DID.
-        /// Skips <see cref="StipplingType.NoPos"/> (portal openings); all other polygons
-        /// export using PosSurface / PosUVIndices. This matches the renderer behaviour.
-        /// </summary>
-        static void TriangulateFaces(GfxObj gfx, Matrix4x4 transform,
-            out List<Vector3> positions, out List<Vector3> normals, out List<Vector2> uvs) {
-            TriangulateFaces(gfx, transform, out positions, out normals, out uvs, out _);
-        }
-
+        // A material can appear both on front faces and on distinct back faces.
         static void TriangulateFaces(GfxObj gfx, Matrix4x4 transform,
             out List<Vector3> positions, out List<Vector3> normals, out List<Vector2> uvs,
             out List<(uint SurfaceDid, int TriStart, int TriCount)> surfaceRanges) {
@@ -123,46 +75,45 @@ namespace WorldBuilder.Shared.Lib {
             uvs = new List<Vector2>();
             surfaceRanges = new List<(uint, int, int)>();
 
-            var rot = transform;
-            rot.M41 = rot.M42 = rot.M43 = 0f;
-            rot.M44 = 1f;
+            if (!Matrix4x4.Invert(transform, out var inverse))
+                throw new InvalidDataException($"GfxObj 0x{gfx.Id:X8} has a singular placement transform.");
+            var normalMatrix = Matrix4x4.Transpose(inverse);
 
-            var polysBySurface = new Dictionary<uint, List<Polygon>>();
+            var polysBySurface = new Dictionary<uint, List<(Polygon Polygon, bool Back)>>();
+            void Group(Polygon poly, short slot, bool back) {
+                if (slot < 0 || slot >= gfx.Surfaces.Count) return;
+                uint surfaceDid = gfx.Surfaces[slot];
+                if (!polysBySurface.TryGetValue(surfaceDid, out var list))
+                    polysBySurface[surfaceDid] = list = [];
+                list.Add((poly, back));
+            }
             foreach (var poly in gfx.Polygons.Values) {
                 if (poly.VertexIds.Count < 3) continue;
-                if (poly.Stippling == StipplingType.NoPos) continue;
-                if (poly.PosSurface < 0 || poly.PosSurface >= gfx.Surfaces.Count) continue;
-
-                uint surfaceDid = gfx.Surfaces[poly.PosSurface];
-                if (!polysBySurface.TryGetValue(surfaceDid, out var list)) {
-                    list = new List<Polygon>();
-                    polysBySurface[surfaceDid] = list;
-                }
-                list.Add(poly);
+                if (!poly.Stippling.HasFlag(StipplingType.NoPos))
+                    Group(poly, poly.PosSurface, false);
+                if (poly.SidesType == 2 && !poly.Stippling.HasFlag(StipplingType.NoNeg))
+                    Group(poly, poly.NegSurface, true);
             }
 
             foreach (var (surfaceDid, polys) in polysBySurface) {
                 int triStart = positions.Count / 3;
-                foreach (var poly in polys)
-                    EmitFace(poly, gfx, transform, rot, reversed: false, useNegUVs: false, positions, normals, uvs);
+                foreach (var (poly, back) in polys)
+                    EmitFace(poly, gfx, transform, normalMatrix, back, positions, normals, uvs);
                 int triCount = positions.Count / 3 - triStart;
                 if (triCount > 0)
                     surfaceRanges.Add((surfaceDid, triStart, triCount));
             }
         }
 
-        static void EmitFace(Polygon poly, GfxObj gfx, Matrix4x4 transform, Matrix4x4 rot,
-            bool reversed, bool useNegUVs,
+        static void EmitFace(Polygon poly, GfxObj gfx, Matrix4x4 transform, Matrix4x4 normalMatrix,
+            bool reversed,
             List<Vector3> positions, List<Vector3> normals, List<Vector2> uvs) {
 
             var corners = new List<(Vector3 p, Vector3 n, Vector2 uv)>();
             for (int i = 0; i < poly.VertexIds.Count; i++) {
-                ushort rawVert = poly.VertexIds[i];
-                if (rawVert < 0) { corners.Clear(); break; }
-
-                ushort vertId = (ushort)rawVert;
+                ushort vertId = poly.VertexIds[i];
                 ushort uvIdx = 0;
-                var uvList = useNegUVs ? poly.NegUVIndices : poly.PosUVIndices;
+                var uvList = reversed ? poly.NegUVIndices : poly.PosUVIndices;
                 if (uvList != null && i < uvList.Count)
                     uvIdx = uvList[i];
 
@@ -173,12 +124,12 @@ namespace WorldBuilder.Shared.Lib {
                     ? new Vector2(vertex.UVs[uvIdx].U, vertex.UVs[uvIdx].V)
                     : Vector2.Zero;
 
-                var localN = vertex.Normal;
+                var localN = Vector3.TransformNormal(vertex.Normal, normalMatrix);
                 float len = localN.Length();
                 if (len > 1e-6f) localN /= len;
                 if (reversed) localN = -localN;
 
-                corners.Add((Vector3.Transform(vertex.Origin, transform), Vector3.TransformNormal(localN, rot), uv));
+                corners.Add((Vector3.Transform(vertex.Origin, transform), localN, uv));
             }
 
             if (corners.Count < 3) return;
@@ -186,6 +137,12 @@ namespace WorldBuilder.Shared.Lib {
             if (reversed) corners.Reverse();
 
             for (int i = 2; i < corners.Count; i++) {
+                // EOR 0x0100493B, polygon 4, repeats vertex IDs within a valid
+                // quad. Skip only the collapsed fan steps. Retain the original
+                // corner UVs on both of the triangles with nonzero area.
+                if (Vector3.Cross(corners[i - 1].p - corners[0].p,
+                    corners[i].p - corners[0].p).LengthSquared() == 0)
+                    continue;
                 positions.Add(corners[0].p); normals.Add(corners[0].n); uvs.Add(corners[0].uv);
                 positions.Add(corners[i - 1].p); normals.Add(corners[i - 1].n); uvs.Add(corners[i - 1].uv);
                 positions.Add(corners[i].p); normals.Add(corners[i].n); uvs.Add(corners[i].uv);

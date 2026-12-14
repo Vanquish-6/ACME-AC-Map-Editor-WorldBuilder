@@ -17,6 +17,9 @@ public readonly record struct MeshStats(
 /// fields the native DAT writer serializes. Setup placement frames are not applied.
 /// </summary>
 public static class GfxObjMesh {
+    // Larger counts need a four-byte packed integer. The current native
+    // encoder and decoder disagree on the low word of that representation.
+    public const int MaxPackedTriangles = 0x3FFF;
     public static MeshStats Stats(GfxObj gfx) {
         var min = new Vector3(float.MaxValue);
         var max = new Vector3(float.MinValue);
@@ -192,8 +195,19 @@ public static class GfxObjMesh {
         IReadOnlyList<uint> surfaces,
         bool deduplicate) {
 
+        if (positions.Count == 0 || positions.Count % 3 != 0)
+            throw new InvalidOperationException("Expected complete triangles.");
+        CheckPolygonCapacity(positions.Count);
+        var materials = surfaces.Count > 0 ? surfaces : gfx.Surfaces;
+        if (materials.Count is < 1 or > 32768 || materials.Any(id => id >> 24 != 8))
+            throw new InvalidOperationException("The mesh needs 1 to 32768 valid Surface IDs.");
         var corners = new List<(Vector3 P, Vector3 N, Vector2 Uv, int Surface)>(positions.Count);
         for (int i = 0; i < positions.Count; i++) {
+            if (i % 3 == 0) {
+                float areaSquared = Vector3.Cross(positions[i + 1] - positions[i], positions[i + 2] - positions[i]).LengthSquared();
+                if (!(areaSquared > 0 && float.IsFinite(areaSquared)))
+                    throw new InvalidOperationException($"Triangle {i / 3 + 1} collapsed or is outside the DAT coordinate range. Check the scale.");
+            }
             var normal = i < normals.Count ? normals[i] : Vector3.UnitZ;
             if (normal.LengthSquared() < 1e-12f)
                 normal = Vector3.UnitZ;
@@ -201,6 +215,10 @@ public static class GfxObjMesh {
                 normal = Vector3.Normalize(normal);
             var uv = i < uvs.Count ? uvs[i] : Vector2.Zero;
             int surface = i < surfaceIndices.Count ? surfaceIndices[i] : 0;
+            if (!IsFinite(normal) || !float.IsFinite(uv.X) || !float.IsFinite(uv.Y))
+                throw new InvalidOperationException($"Corner {i + 1} has an invalid normal or texture coordinate.");
+            if (surface < 0 || surface >= materials.Count)
+                throw new InvalidOperationException($"Corner {i + 1} has an invalid surface index.");
             corners.Add((positions[i], normal, uv, surface));
         }
 
@@ -211,7 +229,7 @@ public static class GfxObjMesh {
         else
             BuildSoup(corners, verts, polys);
 
-        gfx.Surfaces = surfaces.Count > 0 ? surfaces.ToList() : gfx.Surfaces.Count > 0 ? gfx.Surfaces : [0];
+        gfx.Surfaces = materials.ToList();
         gfx.VertexArray = new VertexArray {
             VertexType = VertexType.CSWVertexType,
             Vertices = verts,
@@ -313,6 +331,12 @@ public static class GfxObjMesh {
 
     public static void AddPrimitive(GfxObj gfx, PrimitiveKind kind, PrimitiveArgs args) {
         var mesh = PrimitiveFactory.Create(kind, args);
+        int firstVertex = gfx.VertexArray.Vertices.Count == 0 ? 0 : gfx.VertexArray.Vertices.Keys.Max() + 1;
+        int firstPolygon = gfx.Polygons.Count == 0 ? 0 : gfx.Polygons.Keys.Max() + 1;
+        if ((long)firstVertex + mesh.Positions.Count > ushort.MaxValue)
+            throw new InvalidOperationException("GfxObj vertex ids are full.");
+        if ((long)firstPolygon + mesh.Indices.Count / 3 > ushort.MaxValue + 1L)
+            throw new InvalidOperationException("GfxObj polygon ids are full.");
         if (gfx.Surfaces.Count == 0)
             gfx.Surfaces.Add(args.SurfaceDid == 0 ? 0x08000001u : args.SurfaceDid);
         int surfaceIndex = 0;
@@ -498,7 +522,9 @@ public static class GfxObjMesh {
         PosUVIndices = [0, 0, 0],
         NegUVIndices = [0, 0, 0],
         Stippling = StipplingType.Positive,
-        SidesType = (int)CullMode.Clockwise,
+        // Native sidedness 0 is one front side. Value 2 means distinct front/back
+        // materials, and the original software path indexes NegSurface for it.
+        SidesType = 0,
     };
 
     static void BuildSoup(
@@ -506,6 +532,7 @@ public static class GfxObjMesh {
         Dictionary<ushort, SWVertex> verts,
         Dictionary<ushort, Polygon> polys) {
 
+        CheckPolygonCapacity(corners.Count);
         ushort vertexId = 0;
         ushort polyId = 0;
         for (int i = 0; i + 2 < corners.Count; i += 3) {
@@ -521,13 +548,13 @@ public static class GfxObjMesh {
         Dictionary<ushort, SWVertex> verts,
         Dictionary<ushort, Polygon> polys) {
 
-        var lookup = new Dictionary<(int, int, int, int, int, int, int), ushort>();
+        CheckPolygonCapacity(corners.Count);
+        // Exact keys preserve tiny valid triangles, large translated positions
+        // and texture seams. Rounding into Int32 used to merge distant points.
+        var lookup = new Dictionary<(Vector3, Vector3, Vector2), ushort>();
         ushort next = 0;
         ushort PolyVertex((Vector3 P, Vector3 N, Vector2 Uv, int Surface) corner) {
-            var key = (
-                Quantize(corner.P.X), Quantize(corner.P.Y), Quantize(corner.P.Z),
-                Quantize(corner.N.X), Quantize(corner.N.Y), Quantize(corner.N.Z),
-                Quantize(corner.Uv.X) ^ Quantize(corner.Uv.Y));
+            var key = (corner.P, corner.N, corner.Uv);
             if (lookup.TryGetValue(key, out ushort existing))
                 return existing;
             ushort id = AddVertex(verts, ref next, corner);
@@ -545,6 +572,11 @@ public static class GfxObjMesh {
         }
     }
 
+    static void CheckPolygonCapacity(int cornerCount) {
+        if ((long)cornerCount / 3 > ushort.MaxValue + 1L)
+            throw new InvalidOperationException("GfxObj polygon ids are full. Reduce the model's triangle count.");
+    }
+
     static ushort AddVertex(
         Dictionary<ushort, SWVertex> verts,
         ref ushort next,
@@ -560,8 +592,6 @@ public static class GfxObjMesh {
         };
         return id;
     }
-
-    static int Quantize(float value) => (int)MathF.Round(value * 100000f);
 
     static List<ushort> PreserveOrder(IEnumerable<ushort>? current, IEnumerable<ushort> keys) {
         var set = keys.ToHashSet();

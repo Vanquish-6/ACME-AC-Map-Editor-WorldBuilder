@@ -140,6 +140,8 @@ namespace WorldBuilder.Shared.Documents {
 
             // Read original LandBlockInfo to get building data (portals, cells, etc.)
             if (!datwriter.TryGet<LandBlockInfo>(infoId, out var lbi)) {
+                if (datwriter.ContainsFile(DatArchive.Cell, infoId))
+                    throw new InvalidDataException($"Cannot replace an unreadable LandBlockInfo 0x{infoId:X8}.");
                 lbi = new LandBlockInfo();
                 lbi.Id = infoId;
                 _logger.LogInformation("[LBDoc]   No original LandBlockInfo found, creating new");
@@ -257,11 +259,11 @@ namespace WorldBuilder.Shared.Documents {
                             continue; // Don't add as Stab
                         }
                         else {
-                            _logger.LogWarning("[LBDoc]   Failed to instantiate building 0x{Id:X8}, adding as regular object", obj.Id);
+                            throw new InvalidDataException($"Cannot place building 0x{obj.Id:X8} with its interior in {Id}.");
                         }
                     }
                     else {
-                        _logger.LogWarning("[LBDoc]   No blueprint found for building 0x{Id:X8}, adding as regular object", obj.Id);
+                        throw new InvalidDataException($"No usable blueprint for building 0x{obj.Id:X8} in {Id}.");
                     }
                 }
 
@@ -282,6 +284,16 @@ namespace WorldBuilder.Shared.Documents {
                 return Task.FromResult(false);
             }
 
+            uint terrainId = (lbId << 16) | 0xFFFF;
+            if (lbi.Objects.Count > 0 || lbi.Buildings.Count > 0 || lbi.NumCells > 0) {
+                if (!datwriter.TryGetLandblock(terrainId, out var terrain))
+                    throw new InvalidDataException($"Missing terrain for {Id}.");
+                if (!terrain.HasObjects) {
+                    terrain.HasObjects = true;
+                    if (!datwriter.TrySaveLandblock(terrain, iteration))
+                        throw new IOException($"Cannot enable objects for {Id}.");
+                }
+            }
             _logger.LogInformation("[LBDoc]   Saved LandBlockInfo 0x{InfoId:X8} successfully", infoId);
             return Task.FromResult(true);
         }
@@ -394,8 +406,7 @@ namespace WorldBuilder.Shared.Documents {
                 uint fullCellId = (lbId << 16) | cellNum;
 
                 if (!datAccess.TryGet<EnvCell>(fullCellId, out var envCell)) {
-                    _logger.LogWarning("[LBDoc]     EnvCell 0x{CellId:X8} not found in dat, skipping", fullCellId);
-                    continue;
+                    throw new InvalidDataException($"Cannot move building with unreadable cell 0x{fullCellId:X8}.");
                 }
 
                 if (hasRotation) {
@@ -451,7 +462,7 @@ namespace WorldBuilder.Shared.Documents {
                 }
 
                 if (!datAccess.TrySave(envCell, iteration)) {
-                    _logger.LogError("[LBDoc]     FAILED to save EnvCell 0x{CellId:X8}", fullCellId);
+                    throw new IOException($"Could not save moved building cell 0x{fullCellId:X8}.");
                 }
                 else {
                     _logger.LogInformation("[LBDoc]     Moved EnvCell 0x{CellId:X8} to ({X:F1},{Y:F1},{Z:F1})",
@@ -542,6 +553,16 @@ namespace WorldBuilder.Shared.Documents {
             MarkDirty();
         }
 
+        // Many complete buildings are raw GfxObj records. The generator
+        // and object browser must accept the same types the loader returns.
+        private static bool NormalizeStaticType(ref StaticObject obj) {
+            uint type = obj.Id >> 24;
+            if (type is not (0x01 or 0x02 or 0x32)) return false;
+            obj.IsSetup = type == 0x02;
+            obj.IsParticleEmitter = type == 0x32;
+            return true;
+        }
+
         /// <summary>
         /// Replaces a static object at the given index with updated data.
         /// </summary>
@@ -551,8 +572,8 @@ namespace WorldBuilder.Shared.Documents {
                 _logger.LogWarning("[LBDoc] UpdateStaticObject: Id is 0 — skipping update (0x00000000 is not a valid asset ID)");
                 return;
             }
-            if ((updatedObj.Id >> 24) != 0x02) {
-                _logger.LogWarning("[LBDoc] UpdateStaticObject: Id 0x{Id:X8} is not a Setup DID (high byte 0x{Type:X2} != 0x02) — skipping", updatedObj.Id, updatedObj.Id >> 24);
+            if (!NormalizeStaticType(ref updatedObj)) {
+                _logger.LogWarning("Cannot place unsupported outdoor object 0x{Id:X8}", updatedObj.Id);
                 return;
             }
             _data.StaticObjects[index] = updatedObj;
@@ -567,8 +588,8 @@ namespace WorldBuilder.Shared.Documents {
                 _logger.LogWarning("[LBDoc] AddStaticObject: Id is 0 — skipping (0x00000000 is not a valid asset ID)");
                 return -1;
             }
-            if ((obj.Id >> 24) != 0x02) {
-                _logger.LogWarning("[LBDoc] AddStaticObject: Id 0x{Id:X8} is not a Setup DID (high byte 0x{Type:X2} != 0x02) — skipping", obj.Id, obj.Id >> 24);
+            if (!NormalizeStaticType(ref obj)) {
+                _logger.LogWarning("Cannot place unsupported outdoor object 0x{Id:X8}", obj.Id);
                 return -1;
             }
             _data.StaticObjects.Add(obj);

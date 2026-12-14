@@ -30,40 +30,50 @@ internal static class DatBspHydrator {
         }
 
         if (cell.PhysicsBspBytes is { Length: > 0 } physicsBytes
-            && TryReadPhysics(physicsBytes, out var physicsRoot)) {
+            && TryReadPhysics(physicsBytes, out var physicsRoot, isCell: true)) {
             cell.PhysicsBSP = new PhysicsBSPTree { Root = physicsRoot };
         }
 
-        if (cell.DrawingTailBytes is { Length: > 0 } drawingBytes
-            && TryReadDrawing(drawingBytes, out var drawingRoot)) {
+        // CellStruct carries the 32-bit has-drawing field in its tail.
+        // A mesh's DrawingBspBytes starts directly at the first node.
+        if (cell.DrawingTailBytes is { Length: >= 8 } drawingBytes
+            && BinaryPrimitives.ReadUInt32LittleEndian(drawingBytes) == 1
+            && TryReadDrawing(drawingBytes, out var drawingRoot, isCell: true)) {
             cell.DrawingBSP = new DrawingBSPTree { Root = drawingRoot };
         }
     }
 
-    private static bool TryReadPhysics(byte[] bytes, out PhysicsBSPNode? root) {
+    private static bool TryReadPhysics(byte[] bytes, out PhysicsBSPNode? root, bool isCell = false) {
         root = null;
-        try {
-            var reader = new BspReader(bytes);
-            root = ReadPhysics(reader);
-            return root != null;
+        for (int pass = isCell ? 0 : 1; pass <= 1; pass++) {
+            try {
+                var reader = new BspReader(bytes, align: pass == 1);
+                var candidate = ReadPhysics(reader);
+                if (isCell && reader.Remaining > 3) continue;
+                root = candidate;
+                return true;
+            }
+            catch (InvalidDataException) { }
         }
-        catch {
-            root = null;
-            return false;
-        }
+        return false;
     }
 
-    private static bool TryReadDrawing(byte[] bytes, out DrawingBSPNode? root) {
+    private static bool TryReadDrawing(byte[] bytes, out DrawingBSPNode? root, bool isCell = false) {
         root = null;
-        try {
-            var reader = new BspReader(bytes);
-            root = ReadDrawing(reader);
-            return root != null;
+        // Retail environment nodes are packed, some legacy trees align each
+        // polygon list. Accept a tree only when all of its nodes were consumed.
+        for (int pass = isCell ? 0 : 1; pass <= 1; pass++) {
+            try {
+                var reader = new BspReader(bytes, align: pass == 1);
+                if (isCell) reader.ReadUInt32();
+                var candidate = ReadDrawing(reader);
+                if (isCell && reader.Remaining > 3) continue;
+                root = candidate;
+                return true;
+            }
+            catch (InvalidDataException) { }
         }
-        catch {
-            root = null;
-            return false;
-        }
+        return false;
     }
 
     private static bool TryReadCell(byte[] bytes, out CellBSPNode? root) {
@@ -204,6 +214,10 @@ internal static class DatBspHydrator {
 
     private static CellBSPNode ReadCell(BspReader reader) {
         uint rawType = reader.ReadUInt32();
+        // Original DM and EOR cell hulls end with a plane, not an indexed
+        // leaf. It has neither a positive nor a negative child.
+        if (rawType == (uint)BSPNodeType.BPFL)
+            return new CellBSPNode { Type = BSPNodeType.BPFL, SplittingPlane = ReadPlane(reader) };
         if (rawType == LeafTag) {
             var leaf = new CellBSPNode {
                 Type = BSPNodeType.Leaf,
@@ -272,6 +286,7 @@ internal static class DatBspHydrator {
         0x4250494E => BSPNodeType.BPIN,
         0x42506E4E => BSPNodeType.BPnN,
         0x42504F4C => BSPNodeType.BPOL,
+        0x4270496E => BSPNodeType.BPOL, // DM BpIn has no children.
         _ => throw new InvalidDataException($"Unknown BSP node type 0x{rawType:X8}."),
     };
 
@@ -281,7 +296,13 @@ internal static class DatBspHydrator {
         private readonly byte[] _bytes;
         private int _offset;
 
-        public BspReader(byte[] bytes) => _bytes = bytes;
+        private readonly bool _align;
+        public int Remaining => _bytes.Length - _offset;
+
+        public BspReader(byte[] bytes, bool align = true) {
+            _bytes = bytes;
+            _align = align;
+        }
 
         public uint ReadUInt32() {
             Ensure(sizeof(uint));
@@ -290,7 +311,7 @@ internal static class DatBspHydrator {
             return value;
         }
 
-        public int ReadInt32() => checked((int)ReadUInt32());
+        public int ReadInt32() => unchecked((int)ReadUInt32());
 
         public ushort ReadUInt16() {
             Ensure(sizeof(ushort));
@@ -299,7 +320,7 @@ internal static class DatBspHydrator {
             return value;
         }
 
-        public short ReadInt16() => checked((short)ReadUInt16());
+        public short ReadInt16() => unchecked((short)ReadUInt16());
 
         public float ReadSingle() {
             Ensure(sizeof(float));
@@ -311,6 +332,7 @@ internal static class DatBspHydrator {
         public Vector3 ReadVector3() => new(ReadSingle(), ReadSingle(), ReadSingle());
 
         public void Align(int alignment) {
+            if (!_align) return;
             int padding = (alignment - (_offset % alignment)) % alignment;
             Ensure(padding);
             _offset += padding;

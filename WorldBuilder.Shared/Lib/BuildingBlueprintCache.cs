@@ -5,6 +5,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Linq;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 
 namespace WorldBuilder.Shared.Lib {
 
@@ -15,8 +16,8 @@ namespace WorldBuilder.Shared.Lib {
     public class EnvCellSnapshot {
         public ushort OriginalCellId;
         public uint Flags;
-        public List<ushort> Surfaces = new();
-        public ushort EnvironmentId;
+        public List<uint> Surfaces = new();
+        public uint EnvironmentId;
         public ushort CellStructure;
         public Vector3 RelativeOrigin;
         public Quaternion Orientation;
@@ -24,6 +25,7 @@ namespace WorldBuilder.Shared.Lib {
         public List<ushort> VisibleCells = new();
         public List<StabSnapshot> StaticObjects = new();
         public uint RestrictionObj;
+        public byte[] TrailingData = [];
     }
 
     /// <summary>
@@ -59,129 +61,60 @@ namespace WorldBuilder.Shared.Lib {
     /// Thread-safe via ConcurrentDictionary.
     /// </summary>
     public static class BuildingBlueprintCache {
-        private static readonly ConcurrentDictionary<uint, BuildingBlueprint?> _blueprintCache = new();
-        private static HashSet<uint>? _buildingModelIds;
-        private static readonly object _scanLock = new();
-
-        /// <summary>
-        /// Checks if a model ID is a known building (has BuildingInfo in any landblock).
-        /// Lazily scans all LandBlockInfo entries on first call.
-        /// </summary>
-        public static bool IsBuildingModelId(uint modelId, IDatReaderWriter dats) {
-            EnsureBuildingIdsSscanned(dats);
-            return _buildingModelIds!.Contains(modelId);
+        // IDs are local to one archive set. Keep the cache scoped to the open reader so
+        // switching eras or reopening a replacement DAT at the same path cannot reuse a donor.
+        private sealed class Catalog {
+            public readonly ConcurrentDictionary<uint, BuildingBlueprint?> Blueprints = new();
+            public readonly Dictionary<uint, List<(uint block, BuildingInfo donor)>> Donors = new();
         }
 
-        public static IReadOnlyCollection<uint> GetAllBuildingModelIds(IDatReaderWriter dats) {
-            EnsureBuildingIdsSscanned(dats);
-            return _buildingModelIds!;
+        private static readonly ConditionalWeakTable<IDatReaderWriter, Lazy<Catalog>> Catalogs = new();
+        private static Catalog GetCatalog(IDatReaderWriter dats) =>
+            Catalogs.GetValue(dats, reader => new Lazy<Catalog>(() => Scan(reader))).Value;
+
+        private static Catalog Scan(IDatReaderWriter dats) {
+            var catalog = new Catalog();
+            // Index the building records once. Scanning every LBI again for each model
+            // made a second preview particularly expensive on full retail worlds.
+            var ids = dats.GetAllIdsOfType<LandBlockInfo>().OrderBy(id => id).ToArray();
+            void Read(uint id) {
+                if (!dats.TryGet<LandBlockInfo>(id, out var info)) return;
+                foreach (var building in info.Buildings) {
+                    if (!catalog.Donors.TryGetValue(building.ModelId, out var donors))
+                        catalog.Donors[building.ModelId] = donors = new();
+                    donors.Add((id >> 16, building));
+                }
+            }
+            if (ids.Length > 0) {
+                foreach (uint id in ids) Read(id);
+            } else {
+                for (uint x = 0; x < 255; x++)
+                    for (uint y = 0; y < 255; y++)
+                        Read((x << 24) | (y << 16) | 0xFFFE);
+            }
+            return catalog;
         }
 
-        /// <summary>
-        /// Gets or extracts a blueprint for the given building model ID.
-        /// Returns null if no existing instance can be found in the dat.
-        /// </summary>
+        public static bool IsBuildingModelId(uint modelId, IDatReaderWriter dats) =>
+            GetCatalog(dats).Donors.ContainsKey(modelId);
+
+        public static IReadOnlyCollection<uint> GetAllBuildingModelIds(IDatReaderWriter dats) =>
+            GetCatalog(dats).Donors.Keys;
+
         public static BuildingBlueprint? GetBlueprint(uint modelId, IDatReaderWriter dats, ILogger? logger = null) {
-            return _blueprintCache.GetOrAdd(modelId, id => ExtractBlueprint(id, dats, logger));
-        }
-
-        /// <summary>
-        /// Clears all cached data. Call when dat files change.
-        /// </summary>
-        public static void ClearCache() {
-            _blueprintCache.Clear();
-            _buildingModelIds = null;
-        }
-
-        private static void EnsureBuildingIdsSscanned(IDatReaderWriter dats) {
-            if (_buildingModelIds != null) return;
-            lock (_scanLock) {
-                if (_buildingModelIds != null) return;
-
-                var ids = new HashSet<uint>();
-                var allLbiIds = dats.GetAllIdsOfType<LandBlockInfo>().ToArray();
-
-                if (allLbiIds.Length == 0) {
-                    // Brute-force fallback
-                    for (uint x = 0; x < 255; x++) {
-                        for (uint y = 0; y < 255; y++) {
-                            var infoId = (uint)(((x << 8) | y) << 16 | 0xFFFE);
-                            if (dats.TryGet<LandBlockInfo>(infoId, out var lbi)) {
-                                foreach (var b in lbi.Buildings)
-                                    ids.Add(b.ModelId);
-                            }
-                        }
-                    }
+            var catalog = GetCatalog(dats);
+            if (!catalog.Donors.TryGetValue(modelId, out var donors)) return null;
+            return catalog.Blueprints.GetOrAdd(modelId, _ => {
+                foreach (var (block, donor) in donors) {
+                    var blueprint = ExtractFromDonor(donor, block, dats, logger);
+                    if (blueprint != null) return blueprint;
                 }
-                else {
-                    foreach (var infoId in allLbiIds) {
-                        if (dats.TryGet<LandBlockInfo>(infoId, out var lbi)) {
-                            foreach (var b in lbi.Buildings)
-                                ids.Add(b.ModelId);
-                        }
-                    }
-                }
-
-                _buildingModelIds = ids;
-            }
+                logger?.LogWarning("[Blueprint] No complete donor for building 0x{ModelId:X8}", modelId);
+                return null;
+            });
         }
 
-        /// <summary>
-        /// Finds a donor instance of the given building model and extracts its EnvCell layout as a blueprint.
-        /// Uses GetAllIdsOfType first, falls back to brute-force scan if needed.
-        /// </summary>
-        private static BuildingBlueprint? ExtractBlueprint(uint modelId, IDatReaderWriter dats, ILogger? logger) {
-            // Try enumeration first
-            var allLbiIds = dats.GetAllIdsOfType<LandBlockInfo>().ToArray();
-            logger?.LogInformation("[Blueprint] Scanning {Count} LandBlockInfo entries for donor of 0x{ModelId:X8}", allLbiIds.Length, modelId);
-
-            var result = FindDonorInIds(modelId, allLbiIds, dats, logger);
-            if (result != null) return result;
-
-            // Fallback: brute-force scan all possible landblock IDs
-            if (allLbiIds.Length == 0) {
-                logger?.LogInformation("[Blueprint] Brute-force scanning for donor of 0x{ModelId:X8}", modelId);
-                for (uint x = 0; x < 255; x++) {
-                    for (uint y = 0; y < 255; y++) {
-                        var infoId = (uint)(((x << 8) | y) << 16 | 0xFFFE);
-                        if (!dats.TryGet<LandBlockInfo>(infoId, out var lbi)) continue;
-                        foreach (var building in lbi.Buildings) {
-                            if (building.ModelId != modelId) continue;
-                            var donorLbId = (infoId >> 16) & 0xFFFF;
-                            var blueprint = ExtractFromDonor(building, (uint)donorLbId, dats, logger);
-                            if (blueprint != null) {
-                                logger?.LogInformation("[Blueprint] Extracted blueprint for 0x{ModelId:X8}: {CellCount} cells (brute-force)",
-                                    modelId, blueprint.Cells.Count);
-                                return blueprint;
-                            }
-                        }
-                    }
-                }
-            }
-
-            logger?.LogWarning("[Blueprint] No donor instance found for building model 0x{ModelId:X8}", modelId);
-            return null;
-        }
-
-        private static BuildingBlueprint? FindDonorInIds(uint modelId, uint[] lbiIds, IDatReaderWriter dats, ILogger? logger) {
-            foreach (var infoId in lbiIds) {
-                if (!dats.TryGet<LandBlockInfo>(infoId, out var lbi)) continue;
-
-                foreach (var building in lbi.Buildings) {
-                    if (building.ModelId != modelId) continue;
-
-                    // Found a donor! Extract the blueprint.
-                    var donorLbId = (infoId >> 16) & 0xFFFF;
-                    var blueprint = ExtractFromDonor(building, (uint)donorLbId, dats, logger);
-                    if (blueprint != null) {
-                        logger?.LogInformation("[Blueprint] Extracted blueprint for 0x{ModelId:X8}: {CellCount} cells from LB 0x{LbId:X4}",
-                            modelId, blueprint.Cells.Count, donorLbId);
-                        return blueprint;
-                    }
-                }
-            }
-            return null;
-        }
+        public static void ClearCache() => Catalogs.Clear();
 
         private static BuildingBlueprint? ExtractFromDonor(BuildingInfo donor, uint donorLbId, IDatReaderWriter dats, ILogger? logger) {
             var blueprint = new BuildingBlueprint {
@@ -207,7 +140,7 @@ namespace WorldBuilder.Shared.Lib {
             int index = 0;
             foreach (var cellId in cellIds.OrderBy(c => c)) {
                 uint fullCellId = (donorLbId << 16) | cellId;
-                if (!dats.TryGet<EnvCell>(fullCellId, out var envCell)) continue;
+                if (!dats.TryGet<EnvCell>(fullCellId, out var envCell)) return null;
 
                 logger?.LogInformation("[Blueprint] Donor EnvCell 0x{CellId:X8} env=0x{EnvId:X4} struct=0x{StructId:X4} portals={Portals} visible={Visible} statics={Statics} flags={Flags} pos=({X:F1},{Y:F1},{Z:F1})",
                     fullCellId, envCell.EnvironmentId, envCell.CellStructure,
@@ -228,15 +161,16 @@ namespace WorldBuilder.Shared.Lib {
                 var snapshot = new EnvCellSnapshot {
                     OriginalCellId = cellId,
                     Flags = envCell.Flags,
-                    EnvironmentId = (ushort)envCell.EnvironmentId,
+                    EnvironmentId = envCell.EnvironmentId,
                     CellStructure = envCell.CellStructure,
                     RelativeOrigin = localOffset,
                     Orientation = localOrientation,
-                    RestrictionObj = envCell.RestrictionObj
+                    RestrictionObj = envCell.RestrictionObj,
+                    TrailingData = envCell.TrailingData.ToArray()
                 };
 
                 // Copy surfaces
-                snapshot.Surfaces.AddRange(envCell.Surfaces.Select(s => (ushort)s));
+                snapshot.Surfaces.AddRange(envCell.Surfaces);
 
                 // Copy cell portals (will be remapped during instantiation)
                 foreach (var cp in envCell.CellPortals) {
@@ -304,163 +238,35 @@ namespace WorldBuilder.Shared.Lib {
             int iteration,
             ILogger? logger) {
 
-            // Build cell ID remap table: originalCellId -> newCellId
-            var remap = new Dictionary<ushort, ushort>();
-            uint startCellIdRaw = currentNumCells + 0x0100U;
-
-            // Guard: verify all new cells fit inside [0x0100, 0xFFFD] before writing anything.
-            // ushort overflow would silently wrap into the outdoor LandCell range (0x0001-0x0040)
-            // or the reserved LBI/LandBlock slots (0xFFFE/0xFFFF), corrupting the DAT.
-            if (startCellIdRaw + (uint)blueprint.Cells.Count > 0xFFFE) {
-                logger?.LogError(
-                    "[Blueprint] InstantiateBlueprint: cell ID overflow — block already has {NumCells} cells; " +
-                    "adding {New} more would exceed 0xFFFD. Aborting.",
-                    currentNumCells, blueprint.Cells.Count);
+            // NumCells is a count, not a high-water mark. Avoid overwriting sparse
+            // interiors, dungeons or staged cells, including when an old building was deleted.
+            const uint capacity = 0xFFFE - 0x100;
+            if (lbId > ushort.MaxValue || currentNumCells > capacity ||
+                blueprint.Cells.Count > capacity - currentNumCells || !ValidFrame(newOrigin, newOrientation))
                 return null;
+
+            var remap = new Dictionary<ushort, ushort>();
+            uint next = 0x0100;
+            foreach (var cell in blueprint.Cells) {
+                while (next < 0xFFFE && dats.ContainsFile(DatArchive.Cell, (lbId << 16) | next)) next++;
+                if (next >= 0xFFFE || !IsEnvCellId(cell.OriginalCellId) ||
+                    !remap.TryAdd(cell.OriginalCellId, (ushort)next++)) return null;
             }
 
-            ushort nextCellId = (ushort)startCellIdRaw;
-            foreach (var cell in blueprint.Cells) {
-                remap[cell.OriginalCellId] = nextCellId;
-                nextCellId++;
-            }
+            // Reject a partial graph before the first write. Never bind an unresolved donor
+            // portal to an unrelated cell that happens to share its number at the destination.
+            bool Missing(ushort id) => IsEnvCellId(id) && !remap.ContainsKey(id);
+            if (blueprint.PortalTemplates.Any(p => Missing(p.OtherCellId) || p.StabList.Any(Missing)) ||
+                blueprint.Cells.Any(c => c.CellPortals.Any(cp => Missing(cp.OtherCellId)) ||
+                    c.VisibleCells.Any(Missing) || !ValidFrame(c.RelativeOrigin, c.Orientation) ||
+                    c.StaticObjects.Any(o => !ValidFrame(o.RelativeOrigin, o.Orientation))))
+                return null;
 
-            // Create and save each new EnvCell
-            // Apply the new building's orientation to transform local-space offsets to world-space
-            foreach (var cell in blueprint.Cells) {
-                var newCellId = remap[cell.OriginalCellId];
-                uint fullCellId = (lbId << 16) | newCellId;
-
-                // Rotate local-space offset by new building orientation, then translate
-                var worldOffset = Vector3.Transform(cell.RelativeOrigin, newOrientation);
-                var worldOrientation = Quaternion.Normalize(newOrientation * cell.Orientation);
-
-                var envCell = new EnvCell {
-                    Id = fullCellId,
-                    Flags = cell.Flags,
-                    EnvironmentId = cell.EnvironmentId,
-                    CellStructure = cell.CellStructure,
-                    RestrictionObj = cell.RestrictionObj,
-                    Position = new Frame {
-                        Origin = newOrigin + worldOffset,
-                        Orientation = worldOrientation
-                    }
-                };
-
-                // Copy surfaces
-                envCell.Surfaces.AddRange(cell.Surfaces.Select(s => (uint)s));
-
-                // Copy and remap cell portals
-                foreach (var cp in cell.CellPortals) {
-                    var remappedCellId = RemapCellId(cp.OtherCellId, remap);
-                    var newPortal = new CellPortal {
-                        Flags = cp.Flags,
-                        PolygonId = cp.PolygonId,
-                        OtherPortalId = cp.OtherPortalId,
-                        OtherCellId = remappedCellId
-                    };
-                    envCell.CellPortals.Add(newPortal);
-
-                    logger?.LogInformation("[Blueprint]     CellPortal: flags=0x{Flags:X4} poly={PolyId} otherCell=0x{NewCellId:X4} (was 0x{OldCellId:X4}) otherPortal={PortalId}",
-                        (ushort)cp.Flags, cp.PolygonId, remappedCellId, cp.OtherCellId, cp.OtherPortalId);
-                }
-
-                // Copy and remap ALL visible cells (building cells remapped, others pass through)
-                foreach (var vc in cell.VisibleCells) {
-                    envCell.VisibleCells.Add(RemapCellId(vc, remap));
-                }
-
-                // Fix up LandCell references in VisibleCells for the new building position.
-                // The donor's VisibleCells contain LandCell IDs (0x0001-0x0040) that are
-                // position-dependent outdoor cell references. When a building is placed at a
-                // different position than the donor, these stale references cause
-                // find_transit_cells to fail portal lookups — especially for buildings near
-                // outdoor cell boundaries, resulting in one-sided walk-through walls.
-                // We apply a 2D cell-coordinate delta (donor → new) to each LandCell reference
-                // to preserve the spatial relationship (e.g. "the cell one step north").
-                var (donorCellX, donorCellY) = PositionToOutdoorCell(blueprint.DonorOrigin);
-                var (newCellX, newCellY) = PositionToOutdoorCell(newOrigin);
-                int cellDeltaX = newCellX - donorCellX;
-                int cellDeltaY = newCellY - donorCellY;
-
-                for (int v = 0; v < envCell.VisibleCells.Count; v++) {
-                    var vc = envCell.VisibleCells[v];
-                    if (vc >= 0x0001 && vc <= 0x0040) {
-                        // Decompose donor LandCell ID → (cellX, cellY), apply delta, recompose
-                        var (vcCellX, vcCellY) = LandCellToXY(vc);
-                        int fixedX = Math.Clamp(vcCellX + cellDeltaX, 0, 7);
-                        int fixedY = Math.Clamp(vcCellY + cellDeltaY, 0, 7);
-                        ushort fixedLandCell = XYToLandCell(fixedX, fixedY);
-
-                        if (vc != fixedLandCell) {
-                            logger?.LogInformation("[Blueprint]     VisibleCell LandCell fixup: 0x{Old:X4} -> 0x{New:X4} (donor cell ({DX},{DY}) -> new cell ({NX},{NY}), delta ({DDX},{DDY}))",
-                                vc, fixedLandCell, donorCellX, donorCellY, newCellX, newCellY, cellDeltaX, cellDeltaY);
-                        }
-                        envCell.VisibleCells[v] = fixedLandCell;
-                    }
-                }
-
-                // Copy static objects with orientation-aware positions
-                foreach (var stab in cell.StaticObjects) {
-                    var stabWorldOffset = Vector3.Transform(stab.RelativeOrigin, newOrientation);
-                    var stabWorldOrientation = Quaternion.Normalize(newOrientation * stab.Orientation);
-                    envCell.StaticObjects.Add(new Stab {
-                        Id = stab.Id,
-                        Frame = new Frame {
-                            Origin = newOrigin + stabWorldOffset,
-                            Orientation = stabWorldOrientation
-                        }
-                    });
-                }
-
-                // Ensure flags are consistent with actual content.
-                // DatReaderWriter's Pack only writes StaticObjects/RestrictionObj when
-                // the corresponding flags are set.
-                if (envCell.StaticObjects.Count > 0)
-                    envCell.Flags |= (uint)EnvCellFlags.HasStaticObjs;
-                else
-                    envCell.Flags &= ~(uint)EnvCellFlags.HasStaticObjs;
-
-                if (envCell.RestrictionObj != 0)
-                    envCell.Flags |= (uint)EnvCellFlags.HasRestrictionObj;
-                else
-                    envCell.Flags &= ~(uint)EnvCellFlags.HasRestrictionObj;
-
-                if (!dats.TrySave(envCell, iteration)) {
-                    logger?.LogError("[Blueprint]   FAILED to save new EnvCell 0x{CellId:X8}", fullCellId);
+            var cells = BuildCells(blueprint, newOrigin, newOrientation, lbId, remap);
+            foreach (var cell in cells) {
+                if (!dats.TrySave(cell, iteration)) {
+                    logger?.LogError("[Blueprint] Failed to save EnvCell 0x{CellId:X8}", cell.Id);
                     return null;
-                }
-                logger?.LogInformation("[Blueprint]   Created EnvCell 0x{CellId:X8} env=0x{EnvId:X4} struct=0x{StructId:X4} portals={Portals} visible={Visible} statics={Statics} flags={Flags} pos=({X:F1},{Y:F1},{Z:F1})",
-                    fullCellId, envCell.EnvironmentId, envCell.CellStructure,
-                    envCell.CellPortals.Count, envCell.VisibleCells.Count, envCell.StaticObjects.Count,
-                    envCell.Flags,
-                    envCell.Position.Origin.X, envCell.Position.Origin.Y, envCell.Position.Origin.Z);
-
-                // Detailed Frame serialization diagnostic
-                try {
-                    var donorFullCellId = (blueprint.DonorLandblockId << 16) | cell.OriginalCellId;
-                    if (dats.TryGet<EnvCell>(donorFullCellId, out var donorCell)) {
-                logger?.LogInformation("[Blueprint]   FRAME donor origin=({X},{Y},{Z}) quat=({W},{QX},{QY},{QZ})",
-                    donorCell.Position.Origin.X, donorCell.Position.Origin.Y, donorCell.Position.Origin.Z,
-                    donorCell.Position.Orientation.W, donorCell.Position.Orientation.X,
-                    donorCell.Position.Orientation.Y, donorCell.Position.Orientation.Z);
-                logger?.LogInformation("[Blueprint]   FRAME new origin=({X},{Y},{Z}) quat=({W},{QX},{QY},{QZ})",
-                    envCell.Position.Origin.X, envCell.Position.Origin.Y, envCell.Position.Origin.Z,
-                    envCell.Position.Orientation.W, envCell.Position.Orientation.X,
-                    envCell.Position.Orientation.Y, envCell.Position.Orientation.Z);
-
-                try {
-                    int donorSize = DatNativeRecords.Pack(donorCell).Length;
-                    int newSize = DatNativeRecords.Pack(envCell).Length;
-                    if (donorSize != newSize) {
-                        logger?.LogWarning("[Blueprint]   FULL SIZE MISMATCH: donor={D} vs new={N}", donorSize, newSize);
-                    }
-                } catch (Exception packEx) {
-                    logger?.LogWarning("[Blueprint]   Pack diag failed: {Msg}", packEx.Message);
-                }
-                    }
-                } catch (Exception ex) {
-                    logger?.LogWarning("[Blueprint]   Diag failed: {Msg}", ex.Message);
                 }
             }
 
@@ -498,7 +304,7 @@ namespace WorldBuilder.Shared.Lib {
 
         /// <summary>
         /// Creates in-memory EnvCell objects from a blueprint for editor preview rendering.
-        /// No DAT writes are performed — these cells are purely transient render data.
+        /// No DAT writes are performed - these cells are purely transient render data.
         /// The real DAT writes happen at export time via LandblockDocument.SaveToDatsInternal.
         /// </summary>
         public static List<EnvCell> ComputePreviewCells(
@@ -507,12 +313,22 @@ namespace WorldBuilder.Shared.Lib {
             Quaternion newOrientation,
             uint lbId) {
 
-            var cells = new List<EnvCell>();
             var remap = new Dictionary<ushort, ushort>();
             ushort nextCellId = 0x0100;
             foreach (var cell in blueprint.Cells)
                 remap[cell.OriginalCellId] = nextCellId++;
+            return BuildCells(blueprint, newOrigin, newOrientation, lbId, remap);
+        }
 
+        private static bool ValidFrame(Vector3 origin, Quaternion rotation) =>
+            float.IsFinite(origin.X) && float.IsFinite(origin.Y) && float.IsFinite(origin.Z) &&
+            float.IsFinite(rotation.LengthSquared()) && rotation.LengthSquared() > 1e-8f;
+
+        private static List<EnvCell> BuildCells(BuildingBlueprint blueprint, Vector3 newOrigin,
+            Quaternion newOrientation, uint lbId, Dictionary<ushort, ushort> remap) {
+            var cells = new List<EnvCell>(blueprint.Cells.Count);
+            var (donorX, donorY) = PositionToOutdoorCell(blueprint.DonorOrigin);
+            var (targetX, targetY) = PositionToOutdoorCell(newOrigin);
             foreach (var cell in blueprint.Cells) {
                 var newCellId = remap[cell.OriginalCellId];
                 uint fullCellId = (lbId << 16) | newCellId;
@@ -522,6 +338,8 @@ namespace WorldBuilder.Shared.Lib {
 
                 var envCell = new EnvCell {
                     Id = fullCellId,
+                    IdEcho = fullCellId,
+                    TrailingData = cell.TrailingData.ToArray(),
                     Flags = cell.Flags,
                     EnvironmentId = cell.EnvironmentId,
                     CellStructure = cell.CellStructure,
@@ -532,7 +350,7 @@ namespace WorldBuilder.Shared.Lib {
                     }
                 };
 
-                envCell.Surfaces.AddRange(cell.Surfaces.Select(s => (uint)s));
+                envCell.Surfaces.AddRange(cell.Surfaces);
 
                 foreach (var cp in cell.CellPortals) {
                     envCell.CellPortals.Add(new CellPortal {
@@ -543,8 +361,15 @@ namespace WorldBuilder.Shared.Lib {
                     });
                 }
 
-                foreach (var vc in cell.VisibleCells)
-                    envCell.VisibleCells.Add(RemapCellId(vc, remap));
+                foreach (var vc in cell.VisibleCells) {
+                    if (vc is >= 1 and <= 64) {
+                        var (x, y) = LandCellToXY(vc);
+                        envCell.VisibleCells.Add(XYToLandCell(Math.Clamp(x + targetX - donorX, 0, 7),
+                            Math.Clamp(y + targetY - donorY, 0, 7)));
+                    } else {
+                        envCell.VisibleCells.Add(RemapCellId(vc, remap));
+                    }
+                }
 
                 foreach (var stab in cell.StaticObjects) {
                     var stabWorldOffset = Vector3.Transform(stab.RelativeOrigin, newOrientation);
@@ -557,15 +382,13 @@ namespace WorldBuilder.Shared.Lib {
                     });
                 }
 
+                // Preserve optional zero-length and zero-valued donor fields as well.
                 if (envCell.StaticObjects.Count > 0)
                     envCell.Flags |= (uint)EnvCellFlags.HasStaticObjs;
-                else
-                    envCell.Flags &= ~(uint)EnvCellFlags.HasStaticObjs;
-
                 if (envCell.RestrictionObj != 0)
                     envCell.Flags |= (uint)EnvCellFlags.HasRestrictionObj;
-                else
-                    envCell.Flags &= ~(uint)EnvCellFlags.HasRestrictionObj;
+                if ((envCell.Flags & (uint)EnvCellFlags.HasRestrictionObj) == 0)
+                    envCell.RestrictionObjNullable = null;
 
                 cells.Add(envCell);
             }

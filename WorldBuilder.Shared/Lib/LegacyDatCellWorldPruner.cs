@@ -15,7 +15,8 @@ public static class LegacyDatCellWorldPruner {
             keepIds.Add(id);
         }
 
-        keepIds.Add(LegacyDatPortalFileIds.Iteration);
+        // The source world set contains content IDs only. RebuildKeepSet
+        // restores the target archive's own iteration separately.
         return keepIds;
     }
 

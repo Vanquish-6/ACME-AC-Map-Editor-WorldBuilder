@@ -1,17 +1,17 @@
+using System.Buffers.Binary;
 using System.Diagnostics.CodeAnalysis;
 using Acme.Dat;
 
 namespace WorldBuilder.Shared.Lib;
 
 /// <summary>
-/// Writes a legacy <c>cell.dat</c> / <c>portal.dat</c> folder by replacing existing records.
-/// The native library only allocates new sectors in retail <c>client_*.dat</c> files, so a
-/// record that is missing or a different size is left unchanged and reported in <see cref="Failures"/>.
+/// Writes legacy export copies. DM portal and cell edits are staged until
+/// <see cref="Flush"/>. Older directory layouts only support same-size edits.
 /// </summary>
 public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
     readonly Dictionary<DatArchive, LegacyDatDatabase> _databases = new();
     readonly List<string> _failures = new();
-    int _suspendFailures;
+    readonly Dictionary<DatArchive, Dictionary<uint, byte[]>> _patches = new();
 
     public DatProjectMode Mode => DatProjectMode.LegacyPreTod;
     public bool CanWrite => true;
@@ -40,19 +40,22 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
         }
     }
 
-    public void SuspendFailures() => _suspendFailures++;
-
-    public void ResumeFailures() => _suspendFailures = Math.Max(0, _suspendFailures - 1);
-
     public bool ContainsFile(DatArchive archive, uint id) =>
-        _databases.TryGetValue(archive, out var database) && database.FileIds.Contains(id);
+        (_patches.TryGetValue(archive, out var patches) && patches.ContainsKey(id))
+        || (_databases.TryGetValue(archive, out var database) && database.FileIds.Contains(id));
 
     public uint[] ListFileIds(DatArchive archive) =>
         _databases.TryGetValue(archive, out var database)
-            ? database.FileIds.ToArray()
+            ? _patches.TryGetValue(archive, out var patches)
+                ? database.FileIds.Union(patches.Keys).ToArray()
+                : database.FileIds.ToArray()
             : Array.Empty<uint>();
 
     public bool TryGetFileBytes(DatArchive archive, uint id, out byte[]? bytes) {
+        if (_patches.TryGetValue(archive, out var patches) && patches.TryGetValue(id, out var pending)) {
+            bytes = (byte[])pending.Clone();
+            return true;
+        }
         bytes = null;
         return _databases.TryGetValue(archive, out var database) && database.TryReadFileBytes(id, out bytes);
     }
@@ -62,6 +65,15 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
         if (!_databases.TryGetValue(archive, out var database)) {
             Fail($"0x{id:X8} cannot be written. This legacy export has no {ArchiveFileName(archive)}.");
             return false;
+        }
+
+        if (database.Version != LegacyDatVersion.DarkMajesty) {
+            Fail($"0x{id:X8} cannot be written. {ArchiveFileName(archive)} is not a Dark Majesty archive.");
+            return false;
+        }
+        if (_patches.TryGetValue(archive, out var patches)) {
+            patches[id] = (byte[])bytes.Clone();
+            return true;
         }
 
         if (!database.TryOverwriteSameSize(id, bytes)) {
@@ -96,6 +108,26 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
     }
 
     public void Flush() {
+        foreach (var (archive, patches) in _patches) {
+            if (patches.Count > 0) Commit(archive, patches);
+        }
+    }
+
+    void Commit(DatArchive archive, Dictionary<uint, byte[]> patches) {
+        string name = ArchiveFileName(archive);
+        _databases[archive].Dispose();
+        _databases.Remove(archive);
+        try {
+            LegacyDatArchiveRewriter.Apply(Path.Combine(DatDirectory, name), patches);
+            patches.Clear();
+        }
+        catch (Exception ex) {
+            Fail($"{name} records could not be committed: {ex.Message}");
+            throw;
+        }
+        finally {
+            Open(archive, name, isCellDatabase: archive == DatArchive.Cell);
+        }
     }
 
     public bool TryGetLandblock(uint id, out LandBlock file) {
@@ -109,9 +141,22 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
 
     public bool TrySaveLandblock(LandBlock file, int iteration = 0) {
         _ = iteration;
-        if (!TryGetFileBytes(DatArchive.Cell, file.Id, out byte[]? original) || original == null) {
-            Fail($"LandBlock 0x{file.Id:X8} is not in cell.dat. Legacy export cannot add a new landblock.");
+        if (!DatRecordTable.LandBlock.Matches(file.Id)) {
+            Fail($"LandBlock 0x{file.Id:X8} must end in FFFF.");
             return false;
+        }
+        if (!TryGetFileBytes(DatArchive.Cell, file.Id, out byte[]? original) || original == null) {
+            if (!_patches.ContainsKey(DatArchive.Cell)) {
+                Fail($"LandBlock 0x{file.Id:X8} cannot be added in this older cell.dat format.");
+                return false;
+            }
+            original = new byte[252];
+            BinaryPrimitives.WriteUInt32LittleEndian(original, file.Id);
+            original[251] = file.Padding;
+            // The dungeon editor supplies an empty terrain stub for indoor-only blocks.
+            if (file.Terrain.Length == 0 && file.Height.Length == 0) {
+                file = new LandBlock { Id = file.Id, HasObjects = file.HasObjects, Terrain = new ushort[81], Height = new byte[81] };
+            }
         }
 
         if (!LegacyLandBlockPatch.TryApply(original, file, out byte[]? patched) || patched == null) {
@@ -144,6 +189,14 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
             return true;
         }
 
+        if (typeof(T) == typeof(GfxObj)
+            && TryGetFileBytes(DatArchive.Portal, id, out var meshBytes)
+            && meshBytes != null
+            && LegacyDatDecoders.TryDecodeGfxObj(meshBytes, LegacyDatVersion.DarkMajesty, out var mesh)) {
+            file = (T)(object)mesh;
+            return true;
+        }
+
         if (typeof(T) == typeof(Palette)
             && TryGetFileBytes(DatArchive.Portal, id, out byte[]? paletteBytes)
             && paletteBytes != null
@@ -153,12 +206,9 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
             return true;
         }
 
-        if (typeof(T) == typeof(EnvCell)
-            && !TryDecodeRecord(id, out file)
-            && TryGetFileBytes(DatArchive.Cell, id, out byte[]? cellBytes)
-            && cellBytes != null
-            && LegacyDatDecoders.TryDecodeLegacyEnvCell(cellBytes, out EnvCell? legacyCell)
-            && legacyCell != null) {
+        if (typeof(T) == typeof(EnvCell)) {
+            if (!TryGetFileBytes(DatArchive.Cell, id, out byte[]? cellBytes) || cellBytes == null
+                || !LegacyDatDecoders.TryDecodeCellById(id, cellBytes, out var legacyCell)) return false;
             file = (T)(object)legacyCell;
             return true;
         }
@@ -170,6 +220,68 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
         _ = iteration;
         if (file is LandBlock landBlock) {
             return TrySaveLandblock(landBlock);
+        }
+
+        if (file is EnvCell or LandBlockInfo && _patches.ContainsKey(DatArchive.Cell)) {
+            return TrySaveCellRecord(file);
+        }
+
+        if (file is GfxObj gfx) {
+            TryGetFileBytes(DatArchive.Portal, gfx.Id, out var existing);
+            if (!LegacyModelWriter.TryEncodeGfxObj(gfx, out var bytes, out var error)) {
+                // A malformed donor may remain untouched. Never publish newly
+                // encoded invalid data or silently ignore a change to it.
+                if (existing != null && LegacyModelWriter.IsUneditedDonor(existing, gfx)) return true;
+                Fail($"GfxObj 0x{gfx.Id:X8} could not be encoded: {error}");
+                return false;
+            }
+            // Imported geometry needs a new drawing tree. Repainting an
+            // existing mesh must leave its original DM trees and ordering intact.
+            if (existing != null && LegacyModelWriter.TryPatchSurfaceIds(existing, gfx, bytes)) {
+                bytes = existing;
+            }
+            return TryWriteFileBytes(DatArchive.Portal, gfx.Id, bytes);
+        }
+        if (file is Setup setup) {
+            if (!LegacyModelWriter.TryEncodeSetup(setup, out var bytes, out var error)) {
+                Fail($"Setup 0x{setup.Id:X8} could not be encoded: {error}");
+                return false;
+            }
+            return TryWriteFileBytes(DatArchive.Portal, setup.Id, bytes);
+        }
+
+        // Animation (0x03) and MotionTable (0x09) use the shared native DM
+        // grammar and can be authored as new portal records. The portal writer
+        // batches these bytes into LegacyDatArchiveRewriter on Flush(), so no
+        // same-size/source-record requirement applies to custom IDs.
+        if (file is Animation animation) {
+            if (!DatRecordTable.Animation.Matches(animation.Id)) {
+                Fail($"Animation 0x{animation.Id:X8} requires a 0x03 record ID.");
+                return false;
+            }
+            try {
+                return TryWriteFileBytes(DatArchive.Portal, animation.Id, DatNativeRecords.Pack(animation));
+            }
+            catch (Exception ex) {
+                Fail($"Animation 0x{animation.Id:X8} could not be encoded: {ex.Message}");
+                return false;
+            }
+        }
+        if (file is MotionTable motionTable) {
+            if (!DatRecordTable.MotionTable.Matches(motionTable.Id)) {
+                Fail($"MotionTable 0x{motionTable.Id:X8} requires a 0x09 record ID.");
+                return false;
+            }
+            try {
+                var motionBytes = DatNativeRecords.Pack(motionTable);
+                if (TryGetFileBytes(DatArchive.Portal, motionTable.Id, out var source) && source != null)
+                    motionBytes = MotionTableExport.PreserveOrder(source, motionTable, motionBytes);
+                return TryWriteFileBytes(DatArchive.Portal, motionTable.Id, motionBytes);
+            }
+            catch (Exception ex) {
+                Fail($"MotionTable 0x{motionTable.Id:X8} could not be encoded: {ex.Message}");
+                return false;
+            }
         }
 
         if (!DatRecordTable.TryGet(typeof(T), out var info)) {
@@ -225,6 +337,7 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
         }
 
         _databases.Clear();
+        _patches.Clear();
     }
 
     void Open(DatArchive archive, string fileName, bool isCellDatabase) {
@@ -233,7 +346,62 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
             throw new FileNotFoundException($"Legacy DAT export requires {fileName}.", path);
         }
 
-        _databases[archive] = new LegacyDatDatabase(path, isCellDatabase, writable: true);
+        var database = new LegacyDatDatabase(path, isCellDatabase, writable: true);
+        _databases[archive] = database;
+        if (database.Version == LegacyDatVersion.DarkMajesty && database.Iteration > 8
+            && ((archive == DatArchive.Portal && database.BlockSize == 1024)
+                || (archive == DatArchive.Cell && database.BlockSize == 256))) {
+            // Reopening after a commit must retain pending bytes if publication failed.
+            if (!_patches.ContainsKey(archive)) _patches.Add(archive, new());
+        }
+    }
+
+    bool TrySaveCellRecord(IDatRecord record) {
+        uint id = GetRecordId(record);
+        try {
+            TryGetFileBytes(DatArchive.Cell, id, out var original);
+            byte[] encoded;
+            if (record is EnvCell cell) {
+                if (original != null && (original.Length < 8
+                    || BinaryPrimitives.ReadUInt32LittleEndian(original.AsSpan(4)) != id
+                    || !LegacyEnvCellRoundTrips(original)))
+                    throw new InvalidDataException("The original cell cannot be reproduced in DM format.");
+                encoded = LegacyDatDecoders.EncodeLegacyEnvCell(cell);
+                if (!LegacyEnvCellRoundTrips(encoded))
+                    throw new InvalidDataException("The edited cell failed DM read-back.");
+            }
+            else {
+                var info = (LandBlockInfo)record;
+                if (!DatRecordTable.LandBlockInfo.Matches(id) || info.NumCells > 0xFEFE)
+                    throw new InvalidDataException("The landblock info ID or cell count is out of range.");
+                if (original != null && (original.Length < 4
+                    || BinaryPrimitives.ReadUInt32LittleEndian(original) != id
+                    || !CodecRoundTrips<LandBlockInfo>(DatKind.LandBlockInfo, original)))
+                    throw new InvalidDataException("The original landblock info cannot be reproduced safely.");
+                encoded = DatNativeRecords.Pack(info);
+                if (!CodecRoundTrips<LandBlockInfo>(DatKind.LandBlockInfo, encoded))
+                    throw new InvalidDataException("The edited landblock info failed read-back.");
+                // A few original archives include dormant non-empty LBIs.
+                // Re-saving an untouched LBI must not activate its terrain.
+                if (original != null && original.AsSpan().SequenceEqual(encoded)) return true;
+                // Publishing new objects or interiors requires setting the terrain
+                // header's has-objects bit or the client will skip the entire LBI.
+                if (info.NumCells != 0 || info.Buildings.Count != 0 || info.Objects.Count != 0) {
+                    uint terrainId = id | 1u;
+                    if (!TryGetLandblock(terrainId, out var terrain))
+                        throw new InvalidDataException($"Missing terrain 0x{terrainId:X8}.");
+                    if (!terrain.HasObjects) {
+                        terrain.HasObjects = true;
+                        if (!TrySaveLandblock(terrain)) return false;
+                    }
+                }
+            }
+            return TryWriteFileBytes(DatArchive.Cell, id, encoded);
+        }
+        catch (Exception ex) {
+            Fail($"{record.GetType().Name} 0x{id:X8} could not be written into cell.dat: {ex.Message}");
+            return false;
+        }
     }
 
     bool TryDecodeRecord<T>(uint id, [MaybeNullWhen(false)] out T file) where T : class, IDatRecord, new() {
@@ -284,11 +452,7 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
         }
     }
 
-    void Fail(string message) {
-        if (_suspendFailures == 0) {
-            _failures.Add(message);
-        }
-    }
+    void Fail(string message) => _failures.Add(message);
 
     static string ArchiveFileName(DatArchive archive) => archive switch {
         DatArchive.Cell => "cell.dat",
@@ -302,6 +466,8 @@ public sealed class LegacyDatSameSizeWriter : IDatReaderWriter {
         LandBlockInfo lbi => lbi.Id,
         EnvCell cell => cell.Id,
         Setup setup => setup.Id,
+        Animation animation => animation.Id,
+        MotionTable motionTable => motionTable.Id,
         Scene scene => scene.Id,
         Palette pal => pal.Id,
         SurfaceTexture st => st.Id,
@@ -334,7 +500,7 @@ static class LegacyLandBlockPatch {
     public static bool TryApply(byte[] original, LandBlock block, out byte[]? patched) {
         patched = null;
         int minimum = HeaderSize + TerrainBytes + HeightBytes;
-        if (original.Length < minimum || block.Terrain.Length < 81 || block.Height.Length < 81) {
+        if (original.Length < minimum || block.Terrain.Length != 81 || block.Height.Length != 81) {
             return false;
         }
 
@@ -344,6 +510,7 @@ static class LegacyLandBlockPatch {
         }
 
         patched = (byte[])original.Clone();
+        BinaryPrimitives.WriteUInt32LittleEndian(patched.AsSpan(4), block.HasObjects ? 1u : 0u);
         for (int i = 0; i < 81; i++) {
             System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(
                 patched.AsSpan(HeaderSize + (i * 2)),

@@ -5,6 +5,37 @@ using WorldBuilder.Shared.Lib.MonsterBuilder;
 namespace WorldBuilder.Tests;
 
 public class MonsterBuilderTests {
+    [Theory]
+    [InlineData("# ACME texture V: bottom-origin\n# AC Setup -> Wavefront OBJ (WorldBuilder)", true)]
+    [InlineData("  # acme texture v: bottom-origin\r\nv 0 0 0", true)]
+    [InlineData("# WorldBuilder generated photo model (Z up)\nvt 0.25 0.75", true)]
+    [InlineData("# AC Setup -> Wavefront OBJ (WorldBuilder)\nvt 0.25 0.75", false)]
+    [InlineData("# This model contains bottom-origin V\nvt 0.25 0.75", false)]
+    [InlineData("usemtl # ACME texture V: bottom-origin", false)]
+    [InlineData("# WorldBuilder generated photo model (Z up) extra words", false)]
+    public void ObjTextureConvention_RecognizesKnownHeadersOnly(string text, bool expected) {
+        Assert.Equal(expected, ObjPartImport.UsesBottomOriginTextureV(text));
+    }
+
+    [Fact]
+    public void TexturedZUpPackage_FlipsVOnceWhileLegacyExportKeepsNativeV() {
+        var legacy = "# AC Setup -> Wavefront OBJ (WorldBuilder)\nv 0 0 0\nv 1 0 0\nv 0 1 0\n"
+            + "vt 0.1 0.2\nvt 0.8 0.3\nvt 0.4 0.9\nf 1/1 2/2 3/3\n";
+        var packaged = "# ACME texture V: bottom-origin\n" + legacy
+            .Replace("vt 0.1 0.2", "vt 0.1 0.8")
+            .Replace("vt 0.8 0.3", "vt 0.8 0.7")
+            .Replace("vt 0.4 0.9", "vt 0.4 0.1");
+        Assert.Equal(ObjUpAxis.ZUp, ObjPartImport.DetectUpAxis(packaged));
+        Assert.True(ObjPartImport.TryParse(legacy, false, out var original, out var legacyError), legacyError);
+        Assert.True(ObjPartImport.TryParse(packaged, false, out var imported, out var packageError), packageError);
+        if (ObjPartImport.UsesBottomOriginTextureV(packaged)) ObjPartImport.FlipV(imported!);
+        Assert.False(ObjPartImport.UsesBottomOriginTextureV(legacy));
+        Assert.Equal(original!.Positions, imported!.Positions);
+        for (int i = 0; i < original.Uvs.Count; i++) {
+            Assert.True(Vector2.Distance(original.Uvs[i], imported.Uvs[i]) < 1e-6f);
+        }
+    }
+
     [Fact]
     public void GfxObj_RoundTrip_KeepsVerticesFacesSurfacesUvsAndNormals() {
         var gfx = TriangleGfx();
@@ -160,6 +191,20 @@ public class MonsterBuilderTests {
         var warning = MonsterValidation.Check(flatSetup, new Dictionary<uint, GfxObj> { [flat.Id] = flat }, null, null, null);
         Assert.Contains(warning.Warnings, issue => issue.Message.Contains("degenerate", StringComparison.Ordinal));
         Assert.DoesNotContain(warning.Fatals, issue => issue.Message.Contains("degenerate", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public void Validation_PreservesTinyFiniteFacesAndWarnsOnUnderflow() {
+        var gfx = TriangleGfx();
+        var setup = TwoPartSetup(gfx.Id, gfx.Id);
+        gfx.VertexArray.Vertices[1].Origin = Vector3.UnitX * 1e-5f;
+        gfx.VertexArray.Vertices[2].Origin = Vector3.UnitY * 1e-5f;
+        var valid = MonsterValidation.Check(setup, new Dictionary<uint, GfxObj> { [gfx.Id] = gfx }, null, null, null);
+        Assert.DoesNotContain(valid.Warnings, issue => issue.Message.Contains("degenerate", StringComparison.Ordinal));
+        gfx.VertexArray.Vertices[1].Origin = Vector3.UnitX * 1e-15f;
+        gfx.VertexArray.Vertices[2].Origin = Vector3.UnitY * 1e-15f;
+        var underflow = MonsterValidation.Check(setup, new Dictionary<uint, GfxObj> { [gfx.Id] = gfx }, null, null, null);
+        Assert.Contains(underflow.Warnings, issue => issue.Message.Contains("degenerate", StringComparison.Ordinal));
     }
 
     [Fact]

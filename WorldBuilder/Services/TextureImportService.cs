@@ -2,6 +2,7 @@ using Avalonia.Media.Imaging;
 using Acme.Dat;
 using DatPixelFormat = Acme.Dat.PixelFormat;
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.Formats;
 using SixLabors.ImageSharp.Formats.Jpeg;
 using SixLabors.ImageSharp.PixelFormats;
 using SixLabors.ImageSharp.Processing;
@@ -10,7 +11,6 @@ using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
 using WorldBuilder.Shared.Documents;
 using WorldBuilder.Shared.Lib;
 using WorldBuilder.Shared.Models;
@@ -38,13 +38,9 @@ namespace WorldBuilder.Services {
 
         private void EnsureGidsAllocated() {
             bool changed = false;
-            foreach (var entry in _store.Entries) {
-                if (entry.Usage == CustomTextureUsage.UiRenderSurface) {
-                    Console.WriteLine($"[TextureImport] Ignoring deprecated UiRenderSurface entry '{entry.Name}' — remove it from custom_textures.json.");
-                    continue;
-                }
-
-                if (entry.RenderSurfaceGid == 0) {
+            foreach (var entry in _store.GetDungeonSurfaces()) {
+                if (entry.RenderSurfaceGid == 0 || entry.SurfaceTextureGid == 0 || entry.SurfaceGid == 0
+                    || LegacyDatReader.IsSyntheticRenderSurfaceId(entry.RenderSurfaceGid)) {
                     AllocateGidsForEntry(entry);
                     changed = true;
                 }
@@ -53,128 +49,139 @@ namespace WorldBuilder.Services {
         }
 
         private void AllocateGidsForEntry(CustomTextureEntry entry) {
-            var existingRs = GetExistingRenderSurfaceIds();
-            var existingSt = GetExistingSurfaceTextureIds();
-            var allocatedRs = _store.Entries.Select(e => e.RenderSurfaceGid).Where(id => id != 0);
-            var allocatedSt = _store.Entries.Select(e => e.SurfaceTextureGid).Where(id => id != 0);
-
-            entry.RenderSurfaceGid = CustomTextureStore.AllocateGid(0x06000000, existingRs.Concat(allocatedRs));
-            entry.SurfaceTextureGid = CustomTextureStore.AllocateGid(0x05000000, existingSt.Concat(allocatedSt));
-
-            if (entry.Usage == CustomTextureUsage.DungeonSurface) {
-                var existingSurf = GetExistingSurfaceIds();
-                var allocatedSurf = _store.Entries.Select(e => e.SurfaceGid).Where(id => id != 0);
-                entry.SurfaceGid = CustomTextureStore.AllocateSurfaceGid(existingSurf.Concat(allocatedSurf));
-            }
+            // Reservations in other editors count even before the project's next export.
+            var dats = _project.DatReaderWriter;
+            var pending = _project.DocumentManager?.ActiveDocs.Values.OfType<PortalDatDocument>()
+                .SelectMany(doc => doc.GetEntryIds()).ToArray() ?? [];
+            if (entry.RenderSurfaceGid == 0 || LegacyDatReader.IsSyntheticRenderSurfaceId(entry.RenderSurfaceGid))
+                entry.RenderSurfaceGid = CustomTextureStore.AllocateGid(0x06000000, dats.GetAllIdsOfType<RenderSurface>()
+                    .Concat(pending).Concat(_store.GetDungeonSurfaces().Select(e => e.RenderSurfaceGid)));
+            if (entry.SurfaceTextureGid == 0)
+                entry.SurfaceTextureGid = CustomTextureStore.AllocateGid(0x05000000, dats.GetAllIdsOfType<SurfaceTexture>()
+                    .Concat(pending).Concat(_store.GetDungeonSurfaces().Select(e => e.SurfaceTextureGid)));
+            if (entry.SurfaceGid == 0)
+                entry.SurfaceGid = CustomTextureStore.AllocateSurfaceGid(dats.GetAllIdsOfType<Surface>()
+                    .Concat(pending).Concat(_store.GetDungeonSurfaces().Select(e => e.SurfaceGid)));
         }
 
-        private uint[] GetExistingRenderSurfaceIds() {
-            try { return _project.DatReaderWriter.GetAllIdsOfType<RenderSurface>().ToArray(); }
-            catch (Exception ex) {
-                Console.WriteLine($"[TextureImport] Failed to read existing RenderSurface IDs: {ex.Message}");
-                return Array.Empty<uint>();
+        /// <summary>Inspect dimensions before allocating a full RGBA surface and decode a single still.</summary>
+        internal static Image<Rgba32> ReadImage(string path) {
+            using var input = File.OpenRead(path);
+            var options = new DecoderOptions { MaxFrames = 1 };
+            var info = Image.Identify(options, input);
+            if (info.Width is < 1 or > 16384 || info.Height is < 1 or > 16384 || (long)info.Width * info.Height > 8192 * 8192)
+                throw new InvalidDataException($"Source image {info.Width}×{info.Height} is too large. Use at most 64 megapixels with each side up to 16384 pixels.");
+            input.Position = 0;
+            var image = Image.Load<Rgba32>(options, input);
+            try {
+                image.Mutate(x => x.AutoOrient());
+                return image;
             }
-        }
-
-        private uint[] GetExistingSurfaceTextureIds() {
-            try { return _project.DatReaderWriter.GetAllIdsOfType<SurfaceTexture>().ToArray(); }
-            catch (Exception ex) {
-                Console.WriteLine($"[TextureImport] Failed to read existing SurfaceTexture IDs: {ex.Message}");
-                return Array.Empty<uint>();
-            }
-        }
-
-        private uint[] GetExistingSurfaceIds() {
-            try { return _project.DatReaderWriter.GetAllIdsOfType<Surface>().ToArray(); }
-            catch (Exception ex) {
-                Console.WriteLine($"[TextureImport] Failed to read existing Surface IDs: {ex.Message}");
-                return Array.Empty<uint>();
+            catch {
+                image.Dispose();
+                throw;
             }
         }
 
         public CustomTextureEntry ImportDungeonSurface(string imagePath, string name) {
-            var entry = _store.Import(imagePath, name, CustomTextureUsage.DungeonSurface);
+            using var image = ReadImage(imagePath);
+            TexturePixelConverter.ValidateTarget(image.Width, image.Height);
+            var entry = new CustomTextureEntry {
+                Name = name, Usage = CustomTextureUsage.DungeonSurface, Width = image.Width, Height = image.Height
+            };
             AllocateGidsForEntry(entry);
-
-            var storedPath = _store.GetImagePath(entry);
-            using var img = Image.Load<Rgba32>(storedPath);
-            entry.Width = img.Width;
-            entry.Height = img.Height;
-
-            _store.Save();
-            return entry;
+            return _store.StoreImage(entry, output => image.SaveAsPng(output));
         }
 
         public CustomTextureEntry ImportTerrainReplacement(string imagePath, string name, TerrainTextureType terrainType) {
-            var existing = _store.GetTerrainReplacement((int)terrainType);
-            if (existing != null) {
-                _store.Remove(existing.Id);
-            }
-
-            var entry = _store.Import(imagePath, name, CustomTextureUsage.TerrainReplace, (int)terrainType);
-            AllocateGidsForEntry(entry);
-            entry.Width = 512;
-            entry.Height = 512;
-            _store.Save();
-            return entry;
+            var dats = _project.DatReaderWriter;
+            var target = ResolveTerrain(dats, terrainType);
+            var linked = TerrainAliases(dats, terrainType);
+            var previous = linked.Select(t => _store.GetTerrainReplacement((int)t)).FirstOrDefault(e => e != null);
+            using var image = ReadImage(imagePath);
+            var entry = new CustomTextureEntry {
+                Name = name, Usage = CustomTextureUsage.TerrainReplace,
+                ReplacesTerrainType = (int)terrainType, LinkedTerrainTypes = linked.Select(t => (int)t).ToList(),
+                ReplacesRenderSurfaceId = target.Id, Width = target.Width, Height = target.Height
+            };
+            return _store.StoreImage(entry, output => image.SaveAsPng(output), previous);
         }
 
-        /// <summary>
-        /// Imports an image to replace an existing RenderSurface by ID (for monster/creature textures).
-        /// Validates that the target RenderSurface exists and is compatible (PFID_A8R8G8B8 format).
-        /// </summary>
+        public IReadOnlyList<TerrainTextureType> TerrainAliases(TerrainTextureType type) =>
+            TerrainAliases(_project.DatReaderWriter, type);
+
+        private static IReadOnlyList<TerrainTextureType> TerrainAliases(IDatReaderWriter reader, TerrainTextureType type) {
+            var records = TerrainRecords(reader);
+            uint id = TerrainImageId(reader, records.FirstOrDefault(r => r.TerrainType == type)
+                ?? throw new InvalidDataException($"Terrain {type} has no texture descriptor."));
+            return records.Where(r => r.TerrainType == type || TryGetTerrainImageId(reader, r) == id)
+                .Select(r => r.TerrainType).Distinct().ToArray();
+        }
+
+        private static List<TMTerrainDesc> TerrainRecords(IDatReaderWriter reader) =>
+            reader.TryGet<Region>(0x13000000, out var region) && region.LandSurf?.TexMerge?.TerrainDesc != null
+                ? region.LandSurf.TexMerge.TerrainDesc
+                : throw new InvalidDataException("Cannot read the terrain texture descriptors in the Region record.");
+
+        private static uint? TryGetTerrainImageId(IDatReaderWriter reader, TMTerrainDesc desc) {
+            uint id = desc.TerrainTex.TextureId;
+            if (id >> 24 != 0x05) return null;
+            if (reader.Mode == DatProjectMode.LegacyPreTod) return id;
+            return reader.TryGet<SurfaceTexture>(id, out var st) && st.Textures.Count == 1 ? st.Textures[0] : null;
+        }
+
+        private static uint TerrainImageId(IDatReaderWriter reader, TMTerrainDesc desc) =>
+            TryGetTerrainImageId(reader, desc) ?? throw new InvalidDataException(
+                $"Terrain {desc.TerrainType} needs one image in texture 0x{desc.TerrainTex.TextureId:X8}.");
+
+        private static ImageTarget ResolveTerrain(IDatReaderWriter reader, TerrainTextureType type) {
+            var desc = TerrainRecords(reader).FirstOrDefault(r => r.TerrainType == type)
+                ?? throw new InvalidDataException($"Terrain {type} has no texture descriptor.");
+            return ResolveImage(reader, TerrainImageId(reader, desc));
+        }
+
+        private sealed record ImageTarget(uint Id, int Width, int Height, RenderSurface? Retail, byte[]? Legacy);
+
+        private static ImageTarget ResolveImage(IDatReaderWriter reader, uint id) {
+            if (reader.Mode == DatProjectMode.LegacyPreTod) {
+                if (LegacyModelTextureDecoder.TryGetSourceTextureId(id, out uint nativeId)) id = nativeId;
+                if (id >> 24 is not (0x05 or 0x06) || !reader.TryGetFileBytes(DatArchive.Portal, id, out var original) || original == null)
+                    throw new InvalidDataException($"Cannot read DM image 0x{id:X8}. Use a 0x05 texture or 0x06 image ID.");
+                var (width, height) = TexturePixelConverter.ValidateLegacy(id, original);
+                return new ImageTarget(id, width, height, null, original);
+            }
+            if (!IsRenderSurfaceDatId(id))
+                throw new InvalidDataException("Enter the image ID beginning with 0x06.");
+            if (!reader.TryGet<RenderSurface>(id, out var existing) || existing.Id != id)
+                throw new InvalidDataException($"RenderSurface 0x{id:X8} was not found.");
+            TexturePixelConverter.ValidateRetail(existing);
+            return new ImageTarget(id, existing.Width, existing.Height, existing, null);
+        }
+
         public bool TryImportRenderSurfaceReplacement(string imagePath, uint renderSurfaceId, string name, out string error) {
-            error = "";
-
-            if (!File.Exists(imagePath)) {
-                error = "Image file not found.";
+            try {
+                var target = ResolveImage(_project.DatReaderWriter, renderSurfaceId);
+                using var image = ReadImage(imagePath);
+                var entry = new CustomTextureEntry {
+                    Name = name, Usage = CustomTextureUsage.RenderSurfaceReplace,
+                    ReplacesRenderSurfaceId = target.Id, Width = target.Width, Height = target.Height
+                };
+                _store.StoreImage(entry, output => image.SaveAsPng(output), _store.GetRenderSurfaceReplacement(target.Id));
+                error = "";
+                return true;
+            }
+            catch (Exception ex) {
+                error = ex.Message;
                 return false;
             }
-
-            var readDats = _project.DatReaderWriter;
-            if (readDats == null) {
-                error = "DAT files not loaded.";
-                return false;
-            }
-
-            // Validate the target RenderSurface exists and is compatible
-            if (!readDats.TryGet<RenderSurface>(renderSurfaceId, out var existing) || existing == null) {
-                error = $"RenderSurface 0x{renderSurfaceId:X8} not found in DAT files.";
-                return false;
-            }
-
-            if (existing.Width <= 0 || existing.Height <= 0) {
-                error = $"RenderSurface 0x{renderSurfaceId:X8} has invalid dimensions {existing.Width}x{existing.Height}.";
-                return false;
-            }
-
-            if (existing.FormatEnum != DatPixelFormat.PFID_A8R8G8B8) {
-                error = $"RenderSurface 0x{renderSurfaceId:X8} uses {existing.Format} format. Only PFID_A8R8G8B8 (uncompressed BGRA) can be replaced. Original is likely DXT-compressed.";
-                return false;
-            }
-
-            // Remove any existing replacement for this RenderSurface ID
-            var existingEntry = _store.GetRenderSurfaceReplacement(renderSurfaceId);
-            if (existingEntry != null) {
-                _store.Remove(existingEntry.Id);
-            }
-
-            // Import the new texture
-            var entry = _store.Import(imagePath, name, CustomTextureUsage.RenderSurfaceReplace);
-            entry.ReplacesRenderSurfaceId = renderSurfaceId;
-            entry.Width = existing.Width;
-            entry.Height = existing.Height;
-            _store.Save();
-
-            Console.WriteLine($"[TextureImport] Imported RenderSurface replacement '{name}' for 0x{renderSurfaceId:X8} ({existing.Width}x{existing.Height}, {existing.Format})");
-            return true;
         }
 
         /// <summary>
         /// Loads an image and converts to BGRA byte data for RenderSurface PFID_A8R8G8B8 format.
         /// </summary>
         public static byte[] LoadImageAsBgra(string imagePath, int targetWidth = 512, int targetHeight = 512) {
-            using var img = Image.Load<Rgba32>(imagePath);
+            TexturePixelConverter.ValidateTarget(targetWidth, targetHeight);
+            using var img = ReadImage(imagePath);
 
             if (img.Width != targetWidth || img.Height != targetHeight) {
                 img.Mutate(x => x.Resize(targetWidth, targetHeight));
@@ -204,7 +211,7 @@ namespace WorldBuilder.Services {
         /// <summary>
         /// Replaces pixel data for an existing portal RenderSurface and stores the result in
         /// <paramref name="portalDoc"/> for deferred export. The base DAT files are never modified directly.
-        /// Supports uncompressed BGRA, uncompressed BGR (intro background), and JPEG stills (connection screen).
+        /// Supports native DM images, uncompressed retail images and retail JPEG stills.
         /// </summary>
         public bool TryOverwriteUiRenderSurface(
             string imagePath,
@@ -218,14 +225,23 @@ namespace WorldBuilder.Services {
                 return false;
             }
 
-            var readDats = _project.DocumentManager?.Dats;
+            var readDats = _project.DocumentManager?.Dats ?? _project.DatReaderWriter;
             if (readDats == null) {
-                detail = "Replace UI texture: DocumentManager.Dats is null.";
+                detail = "Open a project before replacing an image.";
                 Console.WriteLine("[TextureImport] " + detail);
                 return false;
             }
 
             try {
+                if (readDats.Mode == DatProjectMode.LegacyPreTod) {
+                    var target = ResolveImage(readDats, renderSurfaceId);
+                    var bgra = LoadImageAsBgra(imagePath, target.Width, target.Height);
+                    portalDoc.SetLegacyPortalFile(target.Id, TexturePixelConverter.ToLegacy(target.Id, target.Legacy!, bgra));
+                    detail = $"Stored native DM image 0x{target.Id:X8} ({target.Width}×{target.Height}).";
+                    return true;
+                }
+                if (!IsRenderSurfaceDatId(renderSurfaceId))
+                    throw new InvalidDataException("Choose an image ID starting with 0x06.");
                 if (!readDats.TryGet<RenderSurface>(renderSurfaceId, out var existing) || existing == null) {
                     detail = $"No RenderSurface at 0x{renderSurfaceId:X8}.";
                     Console.WriteLine("[TextureImport] Replace UI texture: " + detail);
@@ -244,28 +260,9 @@ namespace WorldBuilder.Services {
 
                     pixels = LoadImageAsJpeg(imagePath, w, h);
                 }
-                else if (existing.FormatEnum == DatPixelFormat.PFID_A8R8G8B8) {
-                    if (w <= 0 || h <= 0) {
-                        detail = $"0x{renderSurfaceId:X8} has invalid dimensions {w}x{h}.";
-                        Console.WriteLine("[TextureImport] Replace UI texture: " + detail);
-                        return false;
-                    }
-
-                    pixels = LoadImageAsBgra(imagePath, w, h);
-                }
-                else if (existing.FormatEnum == DatPixelFormat.PFID_R8G8B8) {
-                    if (w <= 0 || h <= 0) {
-                        detail = $"0x{renderSurfaceId:X8} has invalid dimensions {w}x{h}.";
-                        Console.WriteLine("[TextureImport] Replace UI texture: " + detail);
-                        return false;
-                    }
-
-                    pixels = LoadImageAsBgr(imagePath, w, h);
-                }
                 else {
-                    detail = $"0x{renderSurfaceId:X8} uses {existing.Format}. Replacements support A8R8G8B8, R8G8B8, and JPEG.";
-                    Console.WriteLine("[TextureImport] Replace UI texture: " + detail);
-                    return false;
+                    TexturePixelConverter.ValidateRetail(existing);
+                    pixels = TexturePixelConverter.ToRetail(existing, LoadImageAsBgra(imagePath, w, h));
                 }
 
                 var rs = RenderSurfaceWithReplacedPixels(existing, pixels);
@@ -286,14 +283,14 @@ namespace WorldBuilder.Services {
         public static bool TryLargestJpegFrameSize(ReadOnlySpan<byte> data, out int width, out int height) {
             width = 0;
             height = 0;
-            int best = 0;
+            long best = 0;
             for (int i = 0; i + 9 < data.Length; i++) {
                 if (data[i] != 0xFF) continue;
                 byte marker = data[i + 1];
                 if (marker is not (0xC0 or 0xC1 or 0xC2)) continue;
                 int frameHeight = (data[i + 5] << 8) | data[i + 6];
                 int frameWidth = (data[i + 7] << 8) | data[i + 8];
-                int area = frameWidth * frameHeight;
+                long area = (long)frameWidth * frameHeight;
                 if (frameWidth <= 0 || frameHeight <= 0 || area <= best) continue;
                 best = area;
                 width = frameWidth;
@@ -304,7 +301,8 @@ namespace WorldBuilder.Services {
         }
 
         public static byte[] LoadImageAsBgr(string imagePath, int targetWidth, int targetHeight) {
-            using var img = Image.Load<Rgba32>(imagePath);
+            TexturePixelConverter.ValidateTarget(targetWidth, targetHeight);
+            using var img = ReadImage(imagePath);
             if (img.Width != targetWidth || img.Height != targetHeight) {
                 img.Mutate(x => x.Resize(targetWidth, targetHeight));
             }
@@ -324,7 +322,8 @@ namespace WorldBuilder.Services {
         }
 
         public static byte[] LoadImageAsRgb(string imagePath, int targetWidth, int targetHeight) {
-            using var img = Image.Load<Rgba32>(imagePath);
+            TexturePixelConverter.ValidateTarget(targetWidth, targetHeight);
+            using var img = ReadImage(imagePath);
             if (img.Width != targetWidth || img.Height != targetHeight) {
                 img.Mutate(x => x.Resize(targetWidth, targetHeight));
             }
@@ -344,7 +343,8 @@ namespace WorldBuilder.Services {
         }
 
         public static byte[] LoadImageAsJpeg(string imagePath, int targetWidth, int targetHeight) {
-            using var img = Image.Load<Rgba32>(imagePath);
+            TexturePixelConverter.ValidateTarget(targetWidth, targetHeight);
+            using var img = ReadImage(imagePath);
             if (img.Width != targetWidth || img.Height != targetHeight) {
                 img.Mutate(x => x.Resize(targetWidth, targetHeight));
             }
@@ -358,7 +358,7 @@ namespace WorldBuilder.Services {
         public static WriteableBitmap? TryCreateWriteableBitmapPreview(string imagePath, int maxEdge) {
             if (!File.Exists(imagePath) || maxEdge < 1) return null;
             try {
-                using var img = Image.Load<Rgba32>(imagePath);
+                using var img = ReadImage(imagePath);
                 int w = img.Width, h = img.Height;
                 int dw = maxEdge, dh = maxEdge;
                 if (w > h)
@@ -384,7 +384,7 @@ namespace WorldBuilder.Services {
                     new Avalonia.PixelSize(dw, dh),
                     new Avalonia.Vector(96, 96),
                     Avalonia.Platform.PixelFormat.Rgba8888,
-                    Avalonia.Platform.AlphaFormat.Premul);
+                    Avalonia.Platform.AlphaFormat.Unpremul);
                 using (var fb = bitmap.Lock())
                     Marshal.Copy(rgba, 0, fb.Address, rgba.Length);
                 return bitmap;
@@ -439,176 +439,86 @@ namespace WorldBuilder.Services {
             };
         }
 
-        /// <summary>
-        /// Writes all custom textures to DATs during export.
-        /// Terrain replacements overwrite existing RenderSurface entries in-place
-        /// (no new B-tree entries, no Region modification needed).
-        /// Dungeon surfaces create new entries since they have no original to overwrite.
-        /// </summary>
+        /// <summary>Write custom images to the export copy, checking all targets before any writes.</summary>
         public void WriteToDats(IDatReaderWriter writer, int? iteration = 0) {
-            // Terrain replacements: overwrite existing RenderSurface in-place
-            WriteTerrainReplacementsToDats(writer, iteration);
-
-            // RenderSurface replacements: overwrite specific RenderSurface IDs (monster/creature textures)
-            WriteRenderSurfaceReplacementsToDats(writer, iteration);
-
-            // Dungeon surfaces: create new entries (these are genuinely new)
-            foreach (var entry in _store.Entries.Where(e => e.Usage == CustomTextureUsage.DungeonSurface)) {
-                var imagePath = _store.GetImagePath(entry);
-                if (!File.Exists(imagePath)) continue;
-
+            var targets = new HashSet<uint>();
+            var plan = new List<(CustomTextureEntry Entry, ImageTarget? Target)>();
+            foreach (var entry in _store.Entries) {
+                if (entry.Usage == CustomTextureUsage.UiRenderSurface) continue;
+                if (!File.Exists(_store.GetImagePath(entry)))
+                    throw new FileNotFoundException($"Custom texture '{entry.Name}' is missing. Restore {entry.ImageFileName} or remove it from the project.");
+                ImageTarget? target = null;
+                switch (entry.Usage) {
+                    case CustomTextureUsage.DungeonSurface:
+                        TexturePixelConverter.ValidateTarget(entry.Width, entry.Height);
+                        if (entry.SurfaceGid >> 16 != 0x0800 || entry.SurfaceTextureGid >> 24 != 0x05
+                            || !IsRenderSurfaceDatId(entry.RenderSurfaceGid))
+                            throw new InvalidDataException($"Invalid record IDs for surface '{entry.Name}'.");
+                        ReserveNew(entry.SurfaceGid);
+                        ReserveNew(entry.SurfaceTextureGid);
+                        if (writer.Mode != DatProjectMode.LegacyPreTod) ReserveNew(entry.RenderSurfaceGid);
+                        break;
+                    case CustomTextureUsage.TerrainReplace when entry.ReplacesTerrainType is int terrain:
+                        target = ResolveTerrain(writer, (TerrainTextureType)terrain);
+                        if (entry.ReplacesRenderSurfaceId != 0 && target.Id != entry.ReplacesRenderSurfaceId)
+                            throw new InvalidDataException($"The image ID for terrain '{entry.Name}' has changed. Import the replacement again.");
+                        break;
+                    case CustomTextureUsage.RenderSurfaceReplace:
+                        target = ResolveImage(writer, entry.ReplacesRenderSurfaceId);
+                        break;
+                    default:
+                        throw new InvalidDataException($"Missing or invalid texture target for '{entry.Name}'.");
+                }
+                if (target != null && !targets.Add(target.Id))
+                    throw new InvalidDataException($"Multiple replacements target 0x{target.Id:X8}. Keep one replacement for the shared image.");
+                plan.Add((entry, target));
+            }
+            foreach (var (entry, target) in plan) {
                 try {
-                    // Validate dimensions are reasonable
-                    if (entry.Width <= 0 || entry.Height <= 0 || entry.Width > 4096 || entry.Height > 4096) {
-                        Console.WriteLine($"[TextureImport] Invalid dimensions {entry.Width}x{entry.Height} for dungeon surface '{entry.Name}'");
-                        continue;
+                    var pixels = LoadImageAsBgra(_store.GetImagePath(entry), target?.Width ?? entry.Width, target?.Height ?? entry.Height);
+                    if (target == null) {
+                        var rs = CreateRenderSurface(entry.RenderSurfaceGid, pixels, entry.Width, entry.Height);
+                        var st = CreateSurfaceTexture(entry.SurfaceTextureGid, rs.Id);
+                        var surface = CreateSurface(entry.SurfaceGid, st.Id);
+                        if (TexturePixelConverter.HasTransparency(pixels))
+                            surface.Type |= SurfaceType.Alpha;
+                        if (writer.Mode == DatProjectMode.LegacyPreTod) {
+                            var records = LegacyModelTextureWriter.Encode(
+                                new Dictionary<uint, Surface> { [surface.Id] = surface },
+                                new Dictionary<uint, SurfaceTexture> { [st.Id] = st },
+                                new Dictionary<uint, RenderSurface> { [rs.Id] = rs });
+                            foreach (var (id, bytes) in records) WritePortal(id, bytes);
+                        }
+                        else {
+                            WritePortal(rs.Id, DatNativeRecords.Pack(rs));
+                            WritePortal(st.Id, DatNativeRecords.Pack(st));
+                            WritePortal(surface.Id, DatNativeRecords.Pack(surface));
+                        }
                     }
-
-                    var bgraData = LoadImageAsBgra(imagePath, entry.Width, entry.Height);
-                    
-                    // Verify buffer size matches expected BGRA size
-                    int expectedSize = entry.Width * entry.Height * 4;
-                    if (bgraData.Length != expectedSize) {
-                        Console.WriteLine($"[TextureImport] Buffer size mismatch for '{entry.Name}': expected {expectedSize} bytes, got {bgraData.Length}");
-                        continue;
+                    else if (target.Legacy != null) {
+                        WritePortal(target.Id, TexturePixelConverter.ToLegacy(target.Id, target.Legacy, pixels));
                     }
-
-                    var rs = CreateRenderSurface(entry.RenderSurfaceGid, bgraData, entry.Width, entry.Height);
-                    writer.TrySave(rs, iteration);
-
-                    var st = CreateSurfaceTexture(entry.SurfaceTextureGid, entry.RenderSurfaceGid);
-                    writer.TrySave(st, iteration);
-
-                    if (entry.SurfaceGid != 0) {
-                        var surf = CreateSurface(entry.SurfaceGid, entry.SurfaceTextureGid);
-                        writer.TrySave(surf, iteration);
+                    else {
+                        var retail = target.Retail!;
+                        byte[] bytes = TexturePixelConverter.ToRetail(retail, pixels);
+                        if (!writer.TrySave(RenderSurfaceWithReplacedPixels(retail, bytes), iteration))
+                            throw new IOException($"Could not replace image 0x{target.Id:X8}.");
                     }
-
-                    Console.WriteLine($"[TextureImport] Exported dungeon surface '{entry.Name}' (RS=0x{entry.RenderSurfaceGid:X8}, ST=0x{entry.SurfaceTextureGid:X8}, Surf=0x{entry.SurfaceGid:X8}, {entry.Width}x{entry.Height}, PFID_A8R8G8B8)");
                 }
                 catch (Exception ex) {
-                    Console.WriteLine($"[TextureImport] Failed to write dungeon surface '{entry.Name}': {ex.Message}");
+                    throw new InvalidDataException($"Cannot export texture '{entry.Name}'. {ex.Message}", ex);
                 }
             }
-        }
 
-        /// <summary>
-        /// Overwrites specific RenderSurface entries by ID (for monster/creature textures).
-        /// Similar to terrain replacements but uses explicit RenderSurface IDs.
-        /// </summary>
-        private void WriteRenderSurfaceReplacementsToDats(IDatReaderWriter writer, int? iteration) {
-            var replacements = _store.GetRenderSurfaceReplacements().ToList();
-            if (replacements.Count == 0) return;
-
-            foreach (var entry in replacements) {
-                var targetRsId = entry.ReplacesRenderSurfaceId;
-                if (targetRsId == 0) continue;
-
-                var imagePath = _store.GetImagePath(entry);
-                if (!File.Exists(imagePath)) continue;
-
-                try {
-                    // Read the original RenderSurface to preserve its format and dimensions
-                    if (!writer.TryGet<RenderSurface>(targetRsId, out var originalRs) || originalRs == null) {
-                        Console.WriteLine($"[TextureImport] Failed to read RenderSurface 0x{targetRsId:X8} for '{entry.Name}'");
-                        continue;
-                    }
-
-                    // Validate format compatibility
-                    if (originalRs.FormatEnum != DatPixelFormat.PFID_A8R8G8B8) {
-                        Console.WriteLine($"[TextureImport] Cannot replace '{entry.Name}': RenderSurface 0x{targetRsId:X8} uses {originalRs.Format}, only PFID_A8R8G8B8 (uncompressed BGRA) can be replaced. Original is likely DXT-compressed.");
-                        continue;
-                    }
-
-                    // Validate dimensions match
-                    if (originalRs.Width != entry.Width || originalRs.Height != entry.Height) {
-                        Console.WriteLine($"[TextureImport] Warning: '{entry.Name}' size {entry.Width}x{entry.Height} doesn't match original {originalRs.Width}x{originalRs.Height}. Resizing to match original...");
-                        entry.Width = originalRs.Width;
-                        entry.Height = originalRs.Height;
-                    }
-
-                    var bgraData = LoadImageAsBgra(imagePath, entry.Width, entry.Height);
-                    
-                    // Use RenderSurfaceWithReplacedPixels to preserve original format/metadata
-                    var rs = RenderSurfaceWithReplacedPixels(originalRs, bgraData);
-                    writer.TrySave(rs, iteration);
-
-                    Console.WriteLine($"[TextureImport] Replaced RenderSurface '{entry.Name}' at 0x{targetRsId:X8} ({originalRs.Width}x{originalRs.Height}, {originalRs.Format})");
-                }
-                catch (Exception ex) {
-                    Console.WriteLine($"[TextureImport] Failed to replace RenderSurface '{entry.Name}': {ex.Message}");
-                }
-            }
-        }
-
-        /// <summary>
-        /// Overwrites existing RenderSurface entries for terrain replacements.
-        /// Instead of creating new GIDs and rewiring the Region, we find the original
-        /// RenderSurface that each terrain type uses and overwrite its pixel data.
-        /// This avoids inserting new B-tree entries which can corrupt the DAT.
-        /// </summary>
-        private void WriteTerrainReplacementsToDats(IDatReaderWriter writer, int? iteration) {
-            var terrainReplacements = _store.GetTerrainReplacements().ToList();
-            if (terrainReplacements.Count == 0) return;
-
-            if (!writer.TryGet<Region>(0x13000000, out var region)) {
-                Console.WriteLine("[TextureImport] Failed to load Region for terrain replacement");
-                return;
+            void ReserveNew(uint id) {
+                if (!targets.Add(id) || writer.ContainsFile(DatArchive.Portal, id)
+                    || (writer.Mode != DatProjectMode.LegacyPreTod && writer.ContainsFile(DatArchive.Highres, id)))
+                    throw new InvalidDataException($"Custom texture record 0x{id:X8} is already in use. Import the new surface with a free ID.");
             }
 
-            foreach (var entry in terrainReplacements) {
-                if (entry.ReplacesTerrainType == null) continue;
-                var targetType = (TerrainTextureType)entry.ReplacesTerrainType.Value;
-
-                var imagePath = _store.GetImagePath(entry);
-                if (!File.Exists(imagePath)) continue;
-
-                var desc = region.TerrainInfo.LandSurfaces.TexMerge.TerrainDesc
-                    .FirstOrDefault(d => d.TerrainType == targetType);
-                if (desc == null) {
-                    Console.WriteLine($"[TextureImport] No TerrainDesc found for {targetType}");
-                    continue;
-                }
-
-                var originalStId = desc.TerrainTex.TextureId;
-                if (!writer.TryGet<SurfaceTexture>(originalStId, out var originalSt) || originalSt.Textures.Count == 0) {
-                    Console.WriteLine($"[TextureImport] Failed to read SurfaceTexture 0x{originalStId:X8} for {targetType}");
-                    continue;
-                }
-
-                var originalRsId = originalSt.Textures[^1];
-
-                try {
-                    // Read the original RenderSurface to preserve its format and dimensions
-                    if (!writer.TryGet<RenderSurface>(originalRsId, out var originalRs) || originalRs == null) {
-                        Console.WriteLine($"[TextureImport] Failed to read original RenderSurface 0x{originalRsId:X8} for terrain '{entry.Name}'");
-                        continue;
-                    }
-
-                    // Validate format compatibility - we can only replace uncompressed BGRA textures
-                    if (originalRs.FormatEnum != DatPixelFormat.PFID_A8R8G8B8) {
-                        Console.WriteLine($"[TextureImport] Cannot replace terrain '{entry.Name}': RenderSurface 0x{originalRsId:X8} uses {originalRs.Format}, only PFID_A8R8G8B8 (uncompressed BGRA) can be replaced. Original is likely DXT-compressed.");
-                        continue;
-                    }
-
-                    // Validate dimensions match
-                    if (originalRs.Width != entry.Width || originalRs.Height != entry.Height) {
-                        Console.WriteLine($"[TextureImport] Warning: terrain '{entry.Name}' size {entry.Width}x{entry.Height} doesn't match original {originalRs.Width}x{originalRs.Height}. Resizing to match original...");
-                        entry.Width = originalRs.Width;
-                        entry.Height = originalRs.Height;
-                    }
-
-                    var bgraData = LoadImageAsBgra(imagePath, entry.Width, entry.Height);
-                    
-                    // Use RenderSurfaceWithReplacedPixels to preserve original format/metadata
-                    var rs = RenderSurfaceWithReplacedPixels(originalRs, bgraData);
-                    writer.TrySave(rs, iteration);
-
-                    Console.WriteLine($"[TextureImport] Replaced terrain '{entry.Name}' by overwriting RS=0x{originalRsId:X8} (via ST=0x{originalStId:X8}, {originalRs.Width}x{originalRs.Height}, {originalRs.Format})");
-                }
-                catch (Exception ex) {
-                    Console.WriteLine($"[TextureImport] Failed to replace terrain '{entry.Name}': {ex.Message}");
-                }
+            void WritePortal(uint id, byte[] bytes) {
+                if (!writer.TryWriteFileBytes(DatArchive.Portal, id, bytes, iteration ?? 0))
+                    throw new IOException($"Could not write texture record 0x{id:X8}.");
             }
         }
 
@@ -631,7 +541,7 @@ namespace WorldBuilder.Services {
             if (!File.Exists(imagePath)) return null;
 
             try {
-                using var img = Image.Load<Rgba32>(imagePath);
+                using var img = ReadImage(imagePath);
                 if (img.Width != size || img.Height != size) {
                     img.Mutate(x => x.Resize(size, size));
                 }
@@ -652,7 +562,7 @@ namespace WorldBuilder.Services {
                     new Avalonia.PixelSize(size, size),
                     new Avalonia.Vector(96, 96),
                     Avalonia.Platform.PixelFormat.Rgba8888,
-                    Avalonia.Platform.AlphaFormat.Premul);
+                    Avalonia.Platform.AlphaFormat.Unpremul);
 
                 using (var fb = bitmap.Lock()) {
                     Marshal.Copy(rgba, 0, fb.Address, rgba.Length);
@@ -673,7 +583,7 @@ namespace WorldBuilder.Services {
             if (!File.Exists(imagePath)) return null;
 
             try {
-                using var img = Image.Load<Rgba32>(imagePath);
+                using var img = ReadImage(imagePath);
                 if (img.Width != width || img.Height != height) {
                     img.Mutate(x => x.Resize(width, height));
                 }

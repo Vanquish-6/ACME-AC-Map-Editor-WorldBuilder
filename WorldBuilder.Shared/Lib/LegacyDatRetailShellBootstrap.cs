@@ -19,10 +19,12 @@ public static class LegacyDatRetailShellBootstrap {
         File.Copy(sourcePath, destinationPath, overwrite: true);
         DatExportFixer.PatchFreeBlocksBeforeExport(destinationPath);
 
-        using var writer = new DefaultDatReaderWriter(outputDirectory, DatAccessType.ReadWrite);
-        var archive = DatCatalog.ArchiveFromFileName(datFileName);
-        DatCatalog.ClearCatalog(writer, archive);
-        writer.Flush();
+        // Header and free-list repairs require an exclusive file handle.
+        using (var writer = new DefaultDatReaderWriter(outputDirectory, DatAccessType.ReadWrite)) {
+            var archive = DatCatalog.ArchiveFromFileName(datFileName);
+            DatCatalog.ClearCatalog(writer, archive);
+            writer.Flush();
+        }
 
         SyncHeaderFileSize(destinationPath);
         DatExportFixer.PatchFreeBlocksBeforeExport(destinationPath);

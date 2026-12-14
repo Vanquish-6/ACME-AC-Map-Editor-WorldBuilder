@@ -79,6 +79,8 @@ internal static class LegacyBspReader {
 
     private static CellBSPNode ReadCellNode(DatBinReader reader, LegacyBspKind kind) {
         uint rawType = reader.ReadUInt32();
+        if (rawType == (uint)BSPNodeType.BPFL)
+            return new CellBSPNode { Type = BSPNodeType.BPFL, SplittingPlane = ReadPlane(reader) };
         if (rawType == LegacyBspLeaf) {
             var leaf = new CellBSPNode {
                 Type = BSPNodeType.Leaf,
@@ -273,6 +275,10 @@ internal static class LegacyBspReader {
     }
 
     private static BSPNodeType MapBranchType(string type) => type switch {
+        // Native BpIn is a terminal polygon list. The editor's retail BPOL is
+        // its in-memory equivalent; emitting retail BPOL is not DM-safe for a
+        // multi-polygon list because the original traversal draws its first one.
+        "BpIn" => BSPNodeType.BPOL,
         "BPnn" => BSPNodeType.BPnn,
         "BPIn" => BSPNodeType.BPIn,
         "BpIN" => BSPNodeType.BpIN,

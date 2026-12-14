@@ -26,18 +26,20 @@ public static class LegacyDatPortalCatalogDeduplicator {
         IDatReaderWriter output,
         uint id,
         int portalIteration,
-        object? seedFileTemplates = null) {
-        _ = seedFileTemplates;
-        return DatCatalog.CopyFile(seed, output, DatArchive.Portal, id, portalIteration);
+        IReadOnlyDictionary<uint, DatBTreeFile>? seedFileTemplates = null) {
+        if (id == 0 || id == DatRecordTable.IterationId
+            || !seed.TryGetFileBytes(DatArchive.Portal, id, out byte[]? bytes) || bytes == null) return false;
+        return TryReplacePortalPayload(output, id, bytes, portalIteration, seedFileTemplates);
     }
 
-        internal static bool TryReplacePortalPayload(
+    internal static bool TryReplacePortalPayload(
         IDatReaderWriter output,
         uint id,
         byte[] bytes,
         int portalIteration,
-        object? seedFileTemplates = null) {
-        _ = seedFileTemplates;
+        IReadOnlyDictionary<uint, DatBTreeFile>? seedFileTemplates = null) {
+        if (seedFileTemplates != null && seedFileTemplates.TryGetValue(id, out var template))
+            return output.Portal().TryWriteFileBytes(id, bytes, bytes.Length, template);
         return output.TryWriteFileBytes(DatArchive.Portal, id, bytes, portalIteration);
     }
 

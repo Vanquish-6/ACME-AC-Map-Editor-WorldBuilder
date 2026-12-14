@@ -44,7 +44,9 @@ namespace WorldBuilder.Shared.Models {
 
         [JsonIgnore] public bool IsReadOnlyDatProject => DatProjectModeInfo.IsReadOnly(DatMode);
 
-        [JsonIgnore] public bool CanExportDats => !IsReadOnlyDatProject;
+        [JsonIgnore] public bool CanExportDats => DatMode is DatProjectMode.Retail or DatProjectMode.LegacyPreTod;
+
+        [JsonIgnore] public bool CanEditModels => DatMode is DatProjectMode.Retail or DatProjectMode.LegacyPreTod;
 
         public static Project? FromDisk(string projectFilePath) {
             if (!File.Exists(projectFilePath)) {
@@ -79,7 +81,11 @@ namespace WorldBuilder.Shared.Models {
             }
 
             if (Directory.Exists(baseDatDirectory)) {
-                foreach (var datFile in DatProjectModeInfo.GetRequiredFiles(datMode)) {
+                var files = DatProjectModeInfo.GetRequiredFiles(datMode).ToList();
+                if (datMode == DatProjectMode.LegacyPreTod) files.Add("language.dat");
+                // An external installation can contain stale conversion reports.
+                // Only the conversion workflow establishes a project conversion policy.
+                foreach (var datFile in files) {
                     var sourcePath = Path.Combine(baseDatDirectory, datFile);
                     var destPath = Path.Combine(baseDatDir, datFile);
 
@@ -208,18 +214,36 @@ namespace WorldBuilder.Shared.Models {
         public Action<string, IReadOnlyList<DungeonDocument>>? OnExportDungeonInstances { get; set; }
 
         public bool ExportDats(string exportDirectory, int portalIteration, Action<string>? onProgress = null) {
-            if (DatMode == DatProjectMode.LegacyPreTod) {
-                return ExportLegacyDats(exportDirectory, onProgress);
-            }
+            if (!CanExportDats || DocumentManager == null)
+                throw new InvalidOperationException("Open a supported DAT project before exporting.");
+            if (!HasFilesForMode(DatMode))
+                throw new InvalidDataException("A required project base DAT is missing.");
+            if (HasTextureEdits && OnExportCustomTextures == null)
+                throw new InvalidOperationException("Custom textures cannot be exported without the texture service.");
 
-            if (!CanExportDats) {
-                throw new InvalidOperationException("Legacy pre-ToD projects are read-only and cannot be exported.");
+            using var batch = new DatExportBatch(exportDirectory, BaseDatDirectory);
+            var documents = CollectExportDocuments();
+            var afterPublish = new List<Action>();
+            var success = DatMode == DatProjectMode.LegacyPreTod
+                ? ExportLegacyDats(batch.Stage, documents, afterPublish, exportDirectory, onProgress)
+                : ExportRetailDats(batch.Stage, documents, afterPublish, exportDirectory, portalIteration, onProgress);
+            if (!success) throw new InvalidOperationException("DAT export was not completed.");
+            onProgress?.Invoke("Publishing verified DAT files...");
+            batch.Publish();
+            // Database updates must never run for a rejected set of DATs.
+            foreach (var action in afterPublish) {
+                try { action(); }
+                catch (Exception e) {
+                    throw new InvalidOperationException($"DAT files were exported, but instance export failed: {e.Message}", e);
+                }
             }
+            return true;
+        }
 
-            if (!Directory.Exists(exportDirectory)) {
-                Directory.CreateDirectory(exportDirectory);
-            }
+        bool HasTextureEdits => CustomTextures.Entries.Any(e => e.Usage != CustomTextureUsage.UiRenderSurface);
 
+        bool ExportRetailDats(string exportDirectory, Dictionary<string, BaseDocument> documents,
+            List<Action> afterPublish, string destination, int portalIteration, Action<string>? onProgress) {
             // Copy base dats from project's base directory
             var datFiles = new[] {
                 "client_cell_1.dat", "client_portal.dat", "client_highres.dat", "client_local_English.dat"
@@ -230,12 +254,11 @@ namespace WorldBuilder.Shared.Models {
                 var sourcePath = Path.Combine(BaseDatDirectory, datFile);
                 var destPath = Path.Combine(exportDirectory, datFile);
 
-                if (File.Exists(sourcePath)) {
-                    File.Copy(sourcePath, destPath, true);
-                }
+                File.Copy(sourcePath, destPath, true);
             }
 
-            var terrainDoc = DocumentManager.GetOrCreateDocumentAsync<TerrainDocument>("terrain").Result;
+            var terrainDoc = DocumentManager.GetOrCreateDocumentAsync<TerrainDocument>("terrain").GetAwaiter().GetResult()
+                ?? throw new InvalidDataException("Cannot load the terrain document.");
 
             // Collect all layers that are marked for export
             var exportLayers = new List<TerrainLayer>();
@@ -251,7 +274,8 @@ namespace WorldBuilder.Shared.Models {
             var layerDocs = new Dictionary<string, LayerDocument>();
 
             foreach (var layer in exportLayers) {
-                var layerDoc = DocumentManager.GetOrCreateDocumentAsync<LayerDocument>(layer.DocumentId).Result;
+                var layerDoc = DocumentManager.GetOrCreateDocumentAsync<LayerDocument>(layer.DocumentId).GetAwaiter().GetResult()
+                    ?? throw new InvalidDataException($"Cannot load terrain layer {layer.Name}.");
                 if (layerDoc != null) {
                     layerDocs[layer.DocumentId] = layerDoc;
                     foreach (var lbKey in layerDoc.TerrainData.Landblocks.Keys) {
@@ -261,7 +285,7 @@ namespace WorldBuilder.Shared.Models {
             }
 
             bool hasDocumentExports = false;
-            foreach (var (_, doc) in DocumentManager.ActiveDocs) {
+            foreach (var (_, doc) in documents) {
                 if (doc is LandblockDocument lbDoc && (lbDoc.IsDirty || lbDoc.LoadedFromProjection)) {
                     hasDocumentExports = true;
                     break;
@@ -280,8 +304,9 @@ namespace WorldBuilder.Shared.Models {
                 }
             }
 
-            bool hasCustomTextureExports = CustomTextures.Entries.Count > 0;
-            if (modifiedLandblocks.Count == 0 && !hasDocumentExports && !hasCustomTextureExports) {
+            bool hasCustomTextureExports = HasTextureEdits;
+            if (modifiedLandblocks.Count == 0 && !hasDocumentExports && !hasCustomTextureExports
+                && (portalIteration <= 0 || portalIteration == DatReaderWriter.GetIteration(DatArchive.Portal))) {
                 onProgress?.Invoke("No DAT changes detected; export will keep copied DATs unchanged.");
                 Console.WriteLine("[Export] No DAT changes detected; copied DATs left untouched.");
                 return true;
@@ -296,12 +321,13 @@ namespace WorldBuilder.Shared.Models {
                 DatExportFixer.PatchFreeBlocksBeforeExport(destPath);
             }
 
-            var writer = new DefaultDatReaderWriter(exportDirectory, DatAccessType.ReadWrite);
+            using var writer = new DefaultDatReaderWriter(exportDirectory, DatAccessType.ReadWrite);
+            int cellIteration = writer.GetIteration(DatArchive.Cell);
             var checksumTargets = new DatExportChecksumTargets();
 
-            if (portalIteration == DatReaderWriter.GetIteration(DatArchive.Portal)) {
-                portalIteration = 0;
-            }
+            writer.RecordWritten = checksumTargets.RecordWrite;
+            int baseIteration = DatReaderWriter.GetIteration(DatArchive.Portal);
+            if (portalIteration <= 0) portalIteration = baseIteration;
 
             const int LANDBLOCK_SIZE = 81;
 
@@ -335,9 +361,8 @@ namespace WorldBuilder.Shared.Models {
                 var lbId = (uint)(lbKey << 16) | 0xFFFF;
 
                 var currentEntries = terrainDoc.GetLandblockInternal(lbKey);
-                if (currentEntries == null) {
-                    continue;
-                }
+                if (currentEntries == null)
+                    throw new InvalidDataException($"Missing terrain for modified block 0x{lbKey:X4}.");
 
                 // Apply changes from each export layer using per-field masks (top-to-bottom)
                 var resolved = new byte[LANDBLOCK_SIZE];
@@ -373,22 +398,23 @@ namespace WorldBuilder.Shared.Models {
                 Array.Copy(currentEntries, snapshot, LANDBLOCK_SIZE);
                 newTerrain[lbKey] = snapshot;
 
-                if (!writer.TryGet<LandBlock>(lbId, out var lb)) {
-                    continue;
-                }
+                if (!writer.TryGet<LandBlock>(lbId, out var lb))
+                    throw new InvalidDataException($"Cannot read modified block 0x{lbId:X8}.");
 
                 for (var i = 0; i < LANDBLOCK_SIZE; i++) {
                     var entry = currentEntries[i];
-                    lb.Terrain[i] = new TerrainInfo {
+                    // Preserve the four terrain bits that are not editable in ACME.
+                    var packed = new TerrainInfo(lb.Terrain[i]) {
                         Road = entry.Road,
                         Scenery = entry.Scenery,
                         Type = (TerrainTextureType)entry.Type
                     };
+                    lb.Terrain[i] = packed;
                     lb.Height[i] = entry.Height;
                 }
 
-                if (writer.TrySave(lb, portalIteration))
-                    checksumTargets.TrackCell(lbId);
+                if (!writer.TrySave(lb, cellIteration))
+                    throw new IOException($"Could not write terrain 0x{lbId:X8}.");
             }
 
             // Reposition DAT static objects (LandBlockInfo.Objects) to match new terrain heights
@@ -433,8 +459,8 @@ namespace WorldBuilder.Shared.Models {
                     }
 
                     if (anyMoved) {
-                        if (writer.TrySave(lbi, portalIteration))
-                            checksumTargets.TrackCell(infoId);
+                        if (!writer.TrySave(lbi, cellIteration))
+                            throw new IOException($"Could not reposition statics in 0x{infoId:X8}.");
                         repoCount++;
                     }
                 }
@@ -448,14 +474,11 @@ namespace WorldBuilder.Shared.Models {
             // Export static object changes from LandblockDocuments, dungeon data, and portal table edits
             // Only save dirty documents -- streamed-in but unmodified docs must not overwrite
             // the base DAT content (which may have been repositioned above).
-            foreach (var (docId, doc) in DocumentManager.ActiveDocs) {
+            foreach (var (docId, doc) in documents) {
                 if (doc is LandblockDocument lbDoc) {
                     if (!lbDoc.IsDirty && !lbDoc.LoadedFromProjection) continue;
-                    if (lbDoc.SaveToDats(writer, portalIteration).GetAwaiter().GetResult() &&
-                        TryParseLandblockDocId(docId, out ushort lbKey)) {
-                        checksumTargets.TrackCell((uint)(lbKey << 16) | 0xFFFF);
-                        checksumTargets.TrackCell((uint)(lbKey << 16) | 0xFFFE);
-                    }
+                    if (!lbDoc.SaveToDats(writer, cellIteration).GetAwaiter().GetResult())
+                        throw new IOException($"Could not export {docId}.");
                 }
                 else if (doc is DungeonDocument dungeonDoc) {
                     var validation = dungeonDoc.ValidateComprehensive();
@@ -468,47 +491,38 @@ namespace WorldBuilder.Shared.Models {
                     Console.WriteLine(
                         $"[Export] Dungeon {docId}: path={exportDirectory}, validation={valErrors} error(s), {valWarnings} warning(s), {fingerprint}");
 
-                    if (valErrors > 0) {
-                        foreach (var err in validation.Where(v => v.Severity == DungeonDocument.ValidationSeverity.Error).Take(10)) {
-                            Console.WriteLine($"[Export]   {err}");
-                        }
-                    }
-
-                    if (dungeonDoc.SaveToDats(writer, portalIteration).GetAwaiter().GetResult()) {
-                        uint lb = dungeonDoc.LandblockKey;
-                        checksumTargets.TrackCell((uint)(lb << 16) | 0xFFFF);
-                        checksumTargets.TrackCell((uint)(lb << 16) | 0xFFFE);
-                        foreach (var cell in dungeonDoc.Cells)
-                            checksumTargets.TrackCell((uint)(lb << 16) | cell.CellNumber);
-                    }
+                    if (valErrors > 0)
+                        throw new InvalidDataException($"{docId} failed validation. " + string.Join(" ",
+                            validation.Where(v => v.Severity == DungeonDocument.ValidationSeverity.Error).Take(3)));
+                    if (!dungeonDoc.SaveToDats(writer, cellIteration).GetAwaiter().GetResult())
+                        throw new IOException($"Could not export {docId}.");
                     dungeonManifestLines.Add($"{docId}: {fingerprint}; validationErrors={valErrors}; validationWarnings={valWarnings}");
                     dungeonManifestLines.Add($"{docId}.teleloc_center_cell={BuildCenteredTeleportLine(dungeonDoc, writer)}");
                 }
                 else if (doc is PortalDatDocument portalDoc) {
-                    if (portalDoc.SaveToDats(writer, portalIteration).GetAwaiter().GetResult()) {
-                        foreach (var fileId in portalDoc.GetEntryIds())
-                            checksumTargets.TrackPortal(fileId);
-                    }
+                    if (!portalDoc.SaveToDats(writer, portalIteration).GetAwaiter().GetResult())
+                        throw new InvalidDataException($"Cannot export portal changes in {docId}.");
                 }
                 else if (doc is LayoutDatDocument layoutDoc) {
-                    layoutDoc.SaveToDats(writer, portalIteration);
+                    if (!layoutDoc.SaveToDats(writer, writer.GetIteration(DatArchive.Local)).GetAwaiter().GetResult())
+                        throw new InvalidDataException($"Cannot export layout changes in {docId}.");
                 }
             }
 
             // Dungeon instance placements (generators/items/portals) for the world database
             var dungeonsWithPlacements = new List<DungeonDocument>();
-            foreach (var (_, doc) in DocumentManager.ActiveDocs) {
+            foreach (var (_, doc) in documents) {
                 if (doc is DungeonDocument dng && dng.InstancePlacements.Count > 0)
                     dungeonsWithPlacements.Add(dng);
             }
             if (dungeonsWithPlacements.Count > 0)
-                OnExportDungeonInstances?.Invoke(exportDirectory, dungeonsWithPlacements);
+                afterPublish.Add(() => OnExportDungeonInstances?.Invoke(destination, dungeonsWithPlacements));
 
             var exportManifestPath = Path.Combine(exportDirectory, "worldbuilder_export_manifest.txt");
             if (dungeonManifestLines.Count > 0) {
                 var manifest = new StringBuilder();
                 manifest.AppendLine($"export_utc={DateTime.UtcNow:O}");
-                manifest.AppendLine($"export_dir={exportDirectory}");
+                manifest.AppendLine($"export_dir={destination}");
                 manifest.AppendLine($"portal_iteration={portalIteration}");
                 foreach (var line in dungeonManifestLines)
                     manifest.AppendLine(line);
@@ -524,11 +538,11 @@ namespace WorldBuilder.Shared.Models {
                 OnExportCustomTextures?.Invoke(writer, portalIteration);
             }
             catch (Exception ex) {
-                Console.WriteLine($"[Export] Error writing custom textures: {ex.Message}");
+                throw new InvalidOperationException($"Custom texture export failed: {ex.Message}", ex);
             }
 
-            // TODO: all other dat iterations
-            writer.SetIteration(DatArchive.Portal, portalIteration);
+            if (portalIteration != baseIteration) writer.SetIteration(DatArchive.Portal, portalIteration);
+            writer.Flush();
 
             onProgress?.Invoke("Running instance reposition...");
 
@@ -545,9 +559,9 @@ namespace WorldBuilder.Shared.Models {
                         OldTerrain = oldTerrain,
                         NewTerrain = newTerrain,
                         LandHeightTable = heightTable,
-                        ExportDirectory = exportDirectory
+                        ExportDirectory = destination
                     };
-                    OnExportReposition(ctx).GetAwaiter().GetResult();
+                    afterPublish.Add(() => OnExportReposition(ctx).GetAwaiter().GetResult());
                 }
             }
 
@@ -596,7 +610,17 @@ namespace WorldBuilder.Shared.Models {
                 && LegacyDatMergeRuleResolver.UsesRetailPortalOverlayDeploy(clientPolicy)
                 && LegacyDatMergeRuleResolver.ShouldEnsureRegionTerrainPortalAssets(clientPolicy);
 
-            if (runFullDmFinalize) {
+            bool converted = File.Exists(conversionManifestPath);
+            if (!converted) {
+                // Native EOR exports are not DM overlays. Do not reapply legacy
+                // UI, shell or catalog policies to an ordinary retail project.
+                foreach (var datFile in datFiles) {
+                    var path = Path.Combine(exportDirectory, datFile);
+                    LegacyDatClientExportFixer.SyncHeaderFileSize(path);
+                    LegacyDatClientExportFixer.WriteNativeNoOpTransaction(path);
+                }
+            }
+            else if (runFullDmFinalize) {
                 onProgress?.Invoke("Finalizing Full DM client DATs (portal overlay, terrain textures, CharGen)...");
                 LegacyDatClientDatRepair.Repair(
                     exportDirectory,
@@ -623,10 +647,10 @@ namespace WorldBuilder.Shared.Models {
             var clientValidation = RetailClientDatExportValidator.Validate(
                 exportDirectory,
                 new RetailClientDatExportValidator.Options {
-                    ExportPolicy = clientPolicy,
+                    ExportPolicy = converted ? clientPolicy : null,
                     RetailSeedDirectory = retailSeedDirectory,
                     RequireOverlayPortalRoot =
-                        LegacyDatMergeRuleResolver.ShouldRequireOverlayPortalRoot(clientPolicy),
+                        converted && LegacyDatMergeRuleResolver.ShouldRequireOverlayPortalRoot(clientPolicy),
                 });
 
             foreach (string error in clientValidation.Errors) {
@@ -646,12 +670,9 @@ namespace WorldBuilder.Shared.Models {
 
             onProgress?.Invoke("Validating export checksums...");
             var checksumReport = DatExportChecksumValidator.ValidateExportDirectory(exportDirectory, checksumTargets);
-            foreach (var line in checksumReport.Lines) {
-                if (line.StartsWith("WARN:", StringComparison.Ordinal))
-                    Console.WriteLine($"[Export] {line}");
-                else
-                    Console.WriteLine($"[Export] {line}");
-            }
+            if (checksumReport.WarningCount > 0)
+                throw new InvalidDataException("Export verification failed. " + string.Join(" ",
+                    checksumReport.Lines.Where(l => l.StartsWith("WARN:", StringComparison.Ordinal)).Take(5)));
 
             if (File.Exists(exportManifestPath) || checksumReport.Lines.Count > 0) {
                 var manifest = new StringBuilder();
@@ -669,15 +690,8 @@ namespace WorldBuilder.Shared.Models {
             return true;
         }
 
-        bool ExportLegacyDats(string exportDirectory, Action<string>? onProgress) {
-            if (DocumentManager == null) {
-                throw new InvalidOperationException("The project is not open, so legacy DATs cannot be exported.");
-            }
-
-            if (!Directory.Exists(exportDirectory)) {
-                Directory.CreateDirectory(exportDirectory);
-            }
-
+        bool ExportLegacyDats(string exportDirectory, Dictionary<string, BaseDocument> documents,
+            List<Action> afterPublish, string destination, Action<string>? onProgress) {
             onProgress?.Invoke("Copying legacy cell.dat and portal.dat...");
             foreach (string datFile in new[] { "cell.dat", "portal.dat", "language.dat" }) {
                 string sourcePath = Path.Combine(BaseDatDirectory, datFile);
@@ -692,7 +706,8 @@ namespace WorldBuilder.Shared.Models {
                 File.Copy(sourcePath, Path.Combine(exportDirectory, datFile), overwrite: true);
             }
 
-            var terrainDoc = DocumentManager.GetOrCreateDocumentAsync<TerrainDocument>("terrain").Result;
+            var terrainDoc = DocumentManager.GetOrCreateDocumentAsync<TerrainDocument>("terrain").GetAwaiter().GetResult()
+                ?? throw new InvalidDataException("Cannot load the terrain document.");
             var exportLayers = new List<TerrainLayer>();
             if (terrainDoc.TerrainData.RootItems != null) {
                 CollectExportLayers(terrainDoc.TerrainData.RootItems, exportLayers);
@@ -701,7 +716,8 @@ namespace WorldBuilder.Shared.Models {
             var modifiedLandblocks = new HashSet<ushort>(terrainDoc.TerrainData.Landblocks.Keys);
             var layerDocs = new Dictionary<string, LayerDocument>();
             foreach (var layer in exportLayers) {
-                var layerDoc = DocumentManager.GetOrCreateDocumentAsync<LayerDocument>(layer.DocumentId).Result;
+                var layerDoc = DocumentManager.GetOrCreateDocumentAsync<LayerDocument>(layer.DocumentId).GetAwaiter().GetResult()
+                    ?? throw new InvalidDataException($"Cannot load terrain layer {layer.Name}.");
                 if (layerDoc == null) {
                     continue;
                 }
@@ -713,7 +729,7 @@ namespace WorldBuilder.Shared.Models {
             }
 
             bool hasDocumentExports = false;
-            foreach (var (_, doc) in DocumentManager.ActiveDocs) {
+            foreach (var (_, doc) in documents) {
                 if (doc is LandblockDocument lbDoc && (lbDoc.IsDirty || lbDoc.LoadedFromProjection)) {
                     hasDocumentExports = true;
                     break;
@@ -725,7 +741,7 @@ namespace WorldBuilder.Shared.Models {
                 }
             }
 
-            bool hasCustomTextureExports = CustomTextures.Entries.Count > 0;
+            bool hasCustomTextureExports = HasTextureEdits;
             if (modifiedLandblocks.Count == 0 && !hasDocumentExports && !hasCustomTextureExports) {
                 onProgress?.Invoke("No DAT changes detected; copied legacy DATs left unchanged.");
                 return true;
@@ -762,9 +778,8 @@ namespace WorldBuilder.Shared.Models {
 
                 uint lbId = (uint)(lbKey << 16) | 0xFFFF;
                 var currentEntries = terrainDoc.GetLandblockInternal(lbKey);
-                if (currentEntries == null || !writer.TryGet<LandBlock>(lbId, out var lb)) {
-                    continue;
-                }
+                if (currentEntries == null || !writer.TryGet<LandBlock>(lbId, out var lb))
+                    throw new InvalidDataException($"Cannot read modified block 0x{lbId:X8}.");
 
                 var resolved = new byte[landblockSize];
                 foreach (var layer in exportLayers) {
@@ -802,11 +817,13 @@ namespace WorldBuilder.Shared.Models {
                 newTerrain[lbKey] = snapshot;
                 for (int i = 0; i < landblockSize; i++) {
                     var entry = currentEntries[i];
-                    lb.Terrain[i] = new TerrainInfo {
+                    // Preserve the four terrain bits that are not editable in ACME.
+                    var packed = new TerrainInfo(lb.Terrain[i]) {
                         Road = entry.Road,
                         Scenery = entry.Scenery,
                         Type = (TerrainTextureType)entry.Type,
                     };
+                    lb.Terrain[i] = packed;
                     lb.Height[i] = entry.Height;
                 }
 
@@ -822,67 +839,54 @@ namespace WorldBuilder.Shared.Models {
 
             if (repoHeightTable != null && oldTerrain.Count > 0 && newTerrain.Count > 0) {
                 onProgress?.Invoke("Repositioning DAT statics...");
-                writer.SuspendFailures();
-                try {
-                    int repoCount = 0;
-                    int skipped = 0;
-                    foreach (var lbKey in modifiedLandblocks) {
-                        if (!oldTerrain.TryGetValue(lbKey, out var oldEntries)
-                            || !newTerrain.TryGetValue(lbKey, out var newEntries)) {
-                            continue;
-                        }
-
-                        uint infoId = (uint)(lbKey << 16) | 0xFFFE;
-                        if (!writer.TryGet<LandBlockInfo>(infoId, out var lbi) || lbi.Objects == null || lbi.Objects.Count == 0) {
-                            continue;
-                        }
-
-                        uint landblockX = (uint)(lbKey >> 8) & 0xFF;
-                        uint landblockY = (uint)(lbKey & 0xFF);
-                        bool anyMoved = false;
-                        foreach (var stab in lbi.Objects) {
-                            float localX = stab.Frame.Origin.X;
-                            float localY = stab.Frame.Origin.Y;
-                            if (localX < 0 || localX > 192f || localY < 0 || localY > 192f) {
-                                continue;
-                            }
-
-                            float oldZ = TerrainHeightSampler.SampleHeightTriangle(
-                                oldEntries, repoHeightTable, localX, localY, landblockX, landblockY);
-                            float newZ = TerrainHeightSampler.SampleHeightTriangle(
-                                newEntries, repoHeightTable, localX, localY, landblockX, landblockY);
-                            float delta = newZ - oldZ;
-                            if (MathF.Abs(delta) < 0.01f) {
-                                continue;
-                            }
-
-                            stab.Frame.Origin = new Vector3(stab.Frame.Origin.X, stab.Frame.Origin.Y, stab.Frame.Origin.Z + delta);
-                            anyMoved = true;
-                        }
-
-                        if (!anyMoved) {
-                            continue;
-                        }
-
-                        if (writer.TrySave(lbi)) {
-                            repoCount++;
-                        }
-                        else {
-                            skipped++;
-                        }
+                int repoCount = 0;
+                foreach (var lbKey in modifiedLandblocks) {
+                    if (!oldTerrain.TryGetValue(lbKey, out var oldEntries)
+                        || !newTerrain.TryGetValue(lbKey, out var newEntries)) {
+                        continue;
                     }
 
-                    onProgress?.Invoke(skipped == 0
-                        ? $"Repositioned statics in {repoCount} landblocks"
-                        : $"Repositioned statics in {repoCount} landblocks. {skipped} landblock info record(s) stayed in their original legacy layout.");
+                    uint infoId = (uint)(lbKey << 16) | 0xFFFE;
+                    if (!writer.TryGet<LandBlockInfo>(infoId, out var lbi) || lbi.Objects == null || lbi.Objects.Count == 0) {
+                        continue;
+                    }
+
+                    uint landblockX = (uint)(lbKey >> 8) & 0xFF;
+                    uint landblockY = (uint)(lbKey & 0xFF);
+                    bool anyMoved = false;
+                    foreach (var stab in lbi.Objects) {
+                        float localX = stab.Frame.Origin.X;
+                        float localY = stab.Frame.Origin.Y;
+                        if (localX < 0 || localX > 192f || localY < 0 || localY > 192f) {
+                            continue;
+                        }
+
+                        float oldZ = TerrainHeightSampler.SampleHeightTriangle(
+                            oldEntries, repoHeightTable, localX, localY, landblockX, landblockY);
+                        float newZ = TerrainHeightSampler.SampleHeightTriangle(
+                            newEntries, repoHeightTable, localX, localY, landblockX, landblockY);
+                        float delta = newZ - oldZ;
+                        if (MathF.Abs(delta) < 0.01f) {
+                            continue;
+                        }
+
+                        stab.Frame.Origin = new Vector3(stab.Frame.Origin.X, stab.Frame.Origin.Y, stab.Frame.Origin.Z + delta);
+                        anyMoved = true;
+                    }
+
+                    if (!anyMoved) {
+                        continue;
+                    }
+
+                    if (!writer.TrySave(lbi))
+                        throw new IOException(LastLegacyFailure(writer, $"Could not reposition statics in 0x{infoId:X8}."));
+                    repoCount++;
                 }
-                finally {
-                    writer.ResumeFailures();
-                }
+                onProgress?.Invoke($"Repositioned statics in {repoCount} landblocks");
             }
 
             onProgress?.Invoke("Writing static objects, dungeons, and portal edits...");
-            foreach (var (docId, doc) in DocumentManager.ActiveDocs) {
+            foreach (var (docId, doc) in documents) {
                 if (doc is LandblockDocument lbDoc) {
                     if (!lbDoc.IsDirty && !lbDoc.LoadedFromProjection) {
                         continue;
@@ -910,7 +914,8 @@ namespace WorldBuilder.Shared.Models {
                     }
                 }
                 else if (doc is LayoutDatDocument layoutDoc) {
-                    layoutDoc.SaveToDats(writer);
+                    if (layoutDoc.EntryCount > 0 && !layoutDoc.SaveToDats(writer).GetAwaiter().GetResult())
+                        throw new InvalidDataException($"Cannot export layout changes in {docId}.");
                 }
             }
 
@@ -919,7 +924,7 @@ namespace WorldBuilder.Shared.Models {
                 OnExportCustomTextures?.Invoke(writer, null);
             }
             catch (Exception ex) {
-                Console.WriteLine($"[Export] Error writing custom textures: {ex.Message}");
+                throw new InvalidOperationException($"Legacy texture export failed. Changes were not committed. {ex.Message}", ex);
             }
 
             if (writer.Failures.Count > 0) {
@@ -929,15 +934,18 @@ namespace WorldBuilder.Shared.Models {
                     + string.Join(System.Environment.NewLine, writer.Failures));
             }
 
+            onProgress?.Invoke("Committing cell and portal records...");
+            writer.Flush();
+
             var dungeonsWithPlacements = new List<DungeonDocument>();
-            foreach (var (_, doc) in DocumentManager.ActiveDocs) {
+            foreach (var (_, doc) in documents) {
                 if (doc is DungeonDocument dungeon && dungeon.InstancePlacements.Count > 0) {
                     dungeonsWithPlacements.Add(dungeon);
                 }
             }
 
             if (dungeonsWithPlacements.Count > 0) {
-                OnExportDungeonInstances?.Invoke(exportDirectory, dungeonsWithPlacements);
+                afterPublish.Add(() => OnExportDungeonInstances?.Invoke(destination, dungeonsWithPlacements));
             }
 
             if (OnExportReposition != null && oldTerrain.Count > 0 && newTerrain.Count > 0 && repoHeightTable != null) {
@@ -947,17 +955,64 @@ namespace WorldBuilder.Shared.Models {
                     OldTerrain = oldTerrain,
                     NewTerrain = newTerrain,
                     LandHeightTable = repoHeightTable,
-                    ExportDirectory = exportDirectory,
+                    ExportDirectory = destination,
                 };
-                OnExportReposition(ctx).GetAwaiter().GetResult();
+                afterPublish.Add(() => OnExportReposition(ctx).GetAwaiter().GetResult());
             }
 
-            onProgress?.Invoke("Legacy cell.dat and portal.dat exported.");
+            onProgress?.Invoke("Legacy cell and portal records saved.");
             return true;
         }
 
         static string LastLegacyFailure(LegacyDatSameSizeWriter writer, string fallback) =>
             writer.Failures.Count == 0 ? fallback : writer.Failures[^1];
+
+        // Closed editors still have project changes. Build a separate export
+        // set without reopening thousands of streamed documents in the UI.
+        Dictionary<string, BaseDocument> CollectExportDocuments() {
+            var storage = DocumentManager.DocumentStorageService;
+            var documents = DocumentManager.ActiveDocs.ToDictionary(kv => kv.Key, kv => kv.Value);
+            var log = Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance;
+            foreach (var prefix in new[] { "landblock_", "dungeon_", PortalDatDocument.DocumentId, LayoutDatDocument.DocumentId }) {
+                foreach (var id in storage.GetDocumentIdsByPrefixAsync(prefix).GetAwaiter().GetResult()) {
+                    if (documents.ContainsKey(id) || !id.StartsWith(prefix, StringComparison.Ordinal)) continue;
+                    BaseDocument? doc = id switch {
+                        PortalDatDocument.DocumentId => new PortalDatDocument(log),
+                        LayoutDatDocument.DocumentId => new LayoutDatDocument(log),
+                        _ when TryParseLandblockDocId(id, out _) => new LandblockDocument(log),
+                        _ when id.StartsWith("dungeon_", StringComparison.Ordinal) &&
+                            ushort.TryParse(id.AsSpan(8), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out _) => new DungeonDocument(log),
+                        _ => null
+                    };
+                    if (doc == null) continue;
+                    var saved = storage.GetDocumentAsync(id).GetAwaiter().GetResult();
+                    doc.Id = id;
+                    if (saved == null || saved.Type != doc.Type || !doc.LoadFromProjection(saved.Data))
+                        throw new InvalidDataException($"Cannot load saved document {id} for export.");
+                    documents.Add(id, doc);
+                }
+            }
+
+            foreach (var (id, doc) in documents.ToArray()) {
+                if (doc is not (LandblockDocument or DungeonDocument)) continue;
+                if (doc is DungeonDocument dungeon && dungeon.Cells.Count > 0 &&
+                    !id.Equals($"dungeon_{dungeon.LandblockKey:X4}", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidDataException($"Dungeon destination does not match the document {id}.");
+                // Simply visiting an area creates a projection. Do not re-encode
+                // base data or undo terrain repositioning for those visits.
+                if (doc is DungeonDocument { Cells.Count: 0, InstancePlacements.Count: 0 }
+                    || doc is LandblockDocument { IsDirty: false, LoadedFromProjection: false }) {
+                    documents.Remove(id);
+                    continue;
+                }
+                using BaseDocument original = doc is LandblockDocument ? new LandblockDocument(log) : new DungeonDocument(log);
+                original.Id = id;
+                if (!DocumentManager.SkipDatStatics && original.InitAsync(DatReaderWriter, DocumentManager).GetAwaiter().GetResult()
+                    && original.SaveToProjection().AsSpan().SequenceEqual(doc.SaveToProjection()))
+                    documents.Remove(id);
+            }
+            return documents;
+        }
 
         private static string BuildDungeonFingerprint(DungeonDocument doc) {
             int cellCount = doc.Cells.Count;

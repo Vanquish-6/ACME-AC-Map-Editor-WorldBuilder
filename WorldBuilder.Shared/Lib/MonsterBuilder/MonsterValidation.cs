@@ -85,11 +85,16 @@ public static class MonsterValidation {
 
     static void CheckGfx(MonsterValidationReport report, string name, GfxObj gfx, Func<uint, bool>? surfaceExists) {
         var verts = gfx.VertexArray?.Vertices ?? [];
+        if (gfx.Polygons.Count > GfxObjMesh.MaxPackedTriangles || gfx.PhysicsPolygons.Count > GfxObjMesh.MaxPackedTriangles
+            || gfx.Surfaces.Count > GfxObjMesh.MaxPackedTriangles)
+            report.Fatal($"{name} exceeds the DAT codec limit of {GfxObjMesh.MaxPackedTriangles} polygons or surfaces per mesh. Reduce the mesh or distribute triangles across more parts.");
         if (verts.Count == 0)
             report.Fatal($"{name} has no vertices.");
         foreach (var vertex in verts.Values) {
             if (!Finite(vertex.Origin) || !Finite(vertex.Normal))
                 report.Fatal($"{name} contains a NaN or infinite vertex.");
+            if (vertex.UVs.Any(uv => !float.IsFinite(uv.U) || !float.IsFinite(uv.V)))
+                report.Fatal($"{name} contains a NaN or infinite texture coordinate.");
         }
 
         int degenerate = 0;
@@ -104,24 +109,31 @@ public static class MonsterValidation {
                     report.Fatal($"{name} polygon {poly.Key} references vertex {polygon.VertexIds[i]}, but the mesh has {verts.Count} vertices.");
                     continue;
                 }
-                if (polygon.PosUVIndices != null && i < polygon.PosUVIndices.Count) {
-                    int uv = polygon.PosUVIndices[i];
-                    if (vertex.UVs.Count == 0 || uv < 0 || uv >= vertex.UVs.Count)
-                        report.Fatal($"{name} polygon {poly.Key} UV index {uv} is outside vertex {polygon.VertexIds[i]}.");
-                }
+                // CPolygon::UnPack (004691a0) consumes exactly num_pts bytes
+                // per active side. Suppressed lists are absent from the record.
+                if (!polygon.Stippling.HasFlag(StipplingType.NoPos)
+                    && (polygon.PosUVIndices == null || polygon.PosUVIndices.Count != polygon.VertexIds.Count
+                        || polygon.PosUVIndices[i] >= vertex.UVs.Count))
+                    report.Fatal($"{name} polygon {poly.Key} has an invalid positive texture coordinate.");
+                if (polygon.SidesType == 2 && !polygon.Stippling.HasFlag(StipplingType.NoNeg)
+                    && (polygon.NegUVIndices == null || polygon.NegUVIndices.Count != polygon.VertexIds.Count
+                        || polygon.NegUVIndices[i] >= vertex.UVs.Count))
+                    report.Fatal($"{name} polygon {poly.Key} has an invalid back-face texture coordinate.");
             }
             if (polygon.PosSurface < 0 || polygon.PosSurface >= gfx.Surfaces.Count)
                 report.Fatal($"{name} polygon {poly.Key} surface index {polygon.PosSurface} is outside the surface list.");
+            if (polygon.SidesType == 2 && (polygon.NegSurface < 0 || polygon.NegSurface >= gfx.Surfaces.Count))
+                report.Fatal($"{name} polygon {poly.Key} back-face surface index {polygon.NegSurface} is outside the surface list.");
             if (IsDegenerate(verts, polygon))
                 degenerate++;
         }
         if (degenerate > 0)
-            report.Warn($"{name} contains {degenerate} degenerate triangles.");
+            report.Warn($"{name} contains {degenerate} degenerate polygons.");
 
         if (surfaceExists != null) {
             foreach (uint surface in gfx.Surfaces) {
                 if (!surfaceExists(surface))
-                    report.Warn($"{name} surface 0x{surface:X8} was not found in the portal DAT.");
+                    report.Fatal($"{name} surface 0x{surface:X8} was not found in the project or portal DAT.");
             }
         }
     }
@@ -142,11 +154,22 @@ public static class MonsterValidation {
     }
 
     static bool IsDegenerate(Dictionary<ushort, SWVertex> verts, Polygon poly) {
-        if (!verts.TryGetValue(poly.VertexIds[0], out var a)
-            || !verts.TryGetValue(poly.VertexIds[1], out var b)
-            || !verts.TryGetValue(poly.VertexIds[2], out var c))
+        if (!verts.TryGetValue(poly.VertexIds[0], out var a))
             return false;
-        return Vector3.Cross(b.Origin - a.Origin, c.Origin - a.Origin).LengthSquared() < 1e-12f;
+        // CPolygon::make_plane (00469050) sums a fan over all num_pts - 2
+        // triangles before normalizing. The first triangle can be collinear,
+        // or nonzero triangles can cancel. Missing vertices are reported above.
+        var normal = Vector3.Zero;
+        for (int i = 1; i + 1 < poly.VertexIds.Count; i++) {
+            if (!verts.TryGetValue(poly.VertexIds[i], out var b)
+                || !verts.TryGetValue(poly.VertexIds[i + 1], out var c))
+                return false;
+            normal += Vector3.Cross(b.Origin - a.Origin, c.Origin - a.Origin);
+        }
+        // Retain the existing finite/underflow policy without an area epsilon.
+        float lengthSquared = normal.LengthSquared();
+        return !(lengthSquared > 0 && float.IsFinite(lengthSquared)
+            && Finite(normal / MathF.Sqrt(lengthSquared)));
     }
 
     static bool Finite(Vector3 value) =>

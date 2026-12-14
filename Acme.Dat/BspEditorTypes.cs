@@ -13,6 +13,7 @@ public enum BSPNodeType : uint {
     BPnN = 0x42506E4E,
     BpnN = 0x42706E4E,
     BPOL = 0x42504F4C,
+    BPFL = 0x4250464C, // Last clipping plane of a cell's BPnn chain.
 }
 
 [Flags]

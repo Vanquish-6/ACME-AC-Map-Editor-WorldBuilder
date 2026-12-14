@@ -94,14 +94,10 @@ namespace WorldBuilder.Lib.Extensions {
             collection.AddSingleton<IDocumentStorageService, DocumentStorageService>();
             collection.AddSingleton(project);
             collection.AddSingleton(project.CustomTextures);
-            collection.AddSingleton<TextureImportService>(sp => {
-                var svc = new TextureImportService(project.CustomTextures, project);
-                project.OnExportCustomTextures = (writer, iteration) => {
-                    svc.WriteToDats(writer, iteration);
-                    svc.UpdateRegionForTerrainReplacements(writer, iteration);
-                };
-                return svc;
-            });
+            // Reopened projects can export before any texture-using editor has been opened.
+            var textures = new TextureImportService(project.CustomTextures, project);
+            project.OnExportCustomTextures = textures.WriteToDats;
+            collection.AddSingleton(textures);
             collection.AddSingleton<InstanceRepositionService>();
             collection.AddSingleton<LandscapeEditorViewModel>();
             collection.AddSingleton<DungeonEditorViewModel>();

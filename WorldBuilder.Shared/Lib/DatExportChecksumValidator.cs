@@ -1,4 +1,5 @@
 using Acme.Dat;
+using System.Security.Cryptography;
 
 namespace WorldBuilder.Shared.Lib {
     /// <summary>
@@ -33,6 +34,26 @@ namespace WorldBuilder.Shared.Lib {
     public sealed class DatExportChecksumTargets {
         public HashSet<uint> CellFileIds { get; } = new();
         public HashSet<uint> PortalFileIds { get; } = new();
+
+        public HashSet<uint> HighresFileIds { get; } = new();
+        public HashSet<uint> LocalFileIds { get; } = new();
+
+        readonly Dictionary<(DatArchive archive, uint id), byte[]> _hashes = new();
+
+        internal void RecordWrite(DatArchive archive, uint id, byte[] data) {
+            _hashes[(archive, id)] = SHA256.HashData(data);
+            var ids = archive switch {
+                DatArchive.Cell => CellFileIds,
+                DatArchive.Portal => PortalFileIds,
+                DatArchive.Highres => HighresFileIds,
+                DatArchive.Local => LocalFileIds,
+                _ => throw new ArgumentOutOfRangeException(nameof(archive))
+            };
+            ids.Add(id);
+        }
+
+        internal bool Matches(DatArchive archive, uint id, byte[] bytes) =>
+            !_hashes.TryGetValue((archive, id), out var hash) || SHA256.HashData(bytes).AsSpan().SequenceEqual(hash);
 
         public void TrackCell(uint fileId) {
             if (fileId != 0) CellFileIds.Add(fileId);
@@ -91,9 +112,9 @@ namespace WorldBuilder.Shared.Lib {
                 }
 
                 try {
-                    var fileBytes = File.ReadAllBytes(path);
-                    int fileChecksum = PortalChecksum.CalcChecksum32(fileBytes);
-                    report.AddInfo($"{datFile}: size={fileBytes.Length} file_checksum=0x{fileChecksum:X8}");
+                    using var input = File.OpenRead(path);
+                    int fileChecksum = PortalChecksum.CalcStreamChecksum32(input);
+                    report.AddInfo($"{datFile}: size={input.Length} file_checksum=0x{fileChecksum:X8}");
                 }
                 catch (Exception ex) {
                     report.AddWarning($"{datFile}: could not read file for checksum ({ex.Message})");
@@ -108,8 +129,12 @@ namespace WorldBuilder.Shared.Lib {
                     IndexCachingStrategy.OnDemand);
 
                 if (targets != null) {
-                    ValidateTrackedEntries(reader, "client_cell_1.dat", targets.CellFileIds, report, onProgress);
-                    ValidateTrackedEntries(reader, "client_portal.dat", targets.PortalFileIds, report, onProgress);
+                    ValidateTrackedEntries(reader.Cell(), "client_cell_1.dat", targets.CellFileIds, targets, report, onProgress);
+                    ValidateTrackedEntries(reader.Portal(), "client_portal.dat", targets.PortalFileIds, targets, report, onProgress);
+                    if (targets.HighresFileIds.Count > 0)
+                        ValidateTrackedEntries(reader.HighRes(), "client_highres.dat", targets.HighresFileIds, targets, report, onProgress);
+                    if (targets.LocalFileIds.Count > 0)
+                        ValidateTrackedEntries(reader.Local(), "client_local_English.dat", targets.LocalFileIds, targets, report, onProgress);
                 }
             }
             catch (Exception ex) {
@@ -128,6 +153,7 @@ namespace WorldBuilder.Shared.Lib {
             IDatReaderWriter database,
             string datLabel,
             HashSet<uint> fileIds,
+            DatExportChecksumTargets targets,
             DatExportChecksumReport report,
             Action<string>? onProgress = null) {
             if (fileIds.Count == 0) {
@@ -135,6 +161,7 @@ namespace WorldBuilder.Shared.Lib {
                 return;
             }
 
+            var catalog = database.Catalog();
             int ok = 0;
             int missing = 0;
             int readFail = 0;
@@ -146,19 +173,24 @@ namespace WorldBuilder.Shared.Lib {
                 if (processed == 1 || processed % 1000 == 0 || processed == fileIds.Count) {
                     onProgress?.Invoke($"Validating checksums for {datLabel} ({processed}/{fileIds.Count})...");
                 }
-                if (!database.Catalog().Tree.HasFile(fileId)) {
+                if (!catalog.Tree.HasFile(fileId)) {
                     missing++;
                     report.AddWarning($"{datLabel} 0x{fileId:X8}: not found in btree after export");
                     continue;
                 }
 
-                if (!database.Catalog().TryGetFileBytes(fileId, out byte[]? bytes, false) ||
+                if (!catalog.TryGetFileBytes(fileId, out byte[]? bytes, false) ||
                     bytes == null || bytes.Length <= 0) {
                     readFail++;
                     report.AddWarning($"{datLabel} 0x{fileId:X8}: TryGetFileBytes failed");
                     continue;
                 }
 
+                if (!targets.Matches(catalog.Archive, fileId, bytes)) {
+                    report.AddWarning($"{datLabel} 0x{fileId:X8}: saved payload differs from the final write.");
+                    readFail++;
+                    continue;
+                }
                 int length = bytes.Length;
                 if (length <= 4) {
                     empty++;

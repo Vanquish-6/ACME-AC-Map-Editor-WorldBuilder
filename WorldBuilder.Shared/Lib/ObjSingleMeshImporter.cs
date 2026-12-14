@@ -1,455 +1,190 @@
 using Acme.Dat;
-using System;
-using System.Collections.Generic;
-using System.Globalization;
-using System.IO;
-using System.Linq;
-using System.Numerics;
+using WorldBuilder.Shared.Documents;
+using WorldBuilder.Shared.Lib.MonsterBuilder;
 
 namespace WorldBuilder.Shared.Lib {
 
     /// <summary>
-    /// Experimental: single Wavefront OBJ (triangulated mesh) → one <see cref="GfxObj"/> + one-part <see cref="Setup"/>.
-    /// Polygons use one existing portal <see cref="Surface"/> DID (retail texture/material).
-    /// Blender-style OBJ (no <c>vt</c>, <c>f v//vn</c>) is normalized on import: corners are flattened to parallel arrays
-    /// and missing UVs get a planar projection from mesh bounds so the portal vertex format is valid.
+    /// Builds static Setups using the same geometry and native record writer as
+    /// Monster Builder. No document is modified until every part passes validation.
     /// </summary>
     public static class ObjSingleMeshImporter {
 
         public sealed record ImportResult(uint GfxObjId, uint SetupId, int TriangleCount, int VertexCount);
+        // Worst case is three unique vertices per triangle. Keep each new static
+        // part inside the same DM transform budget as the painter BSP exporter.
+        internal const int TrianglesPerPart = LegacyPainterBsp.MaxPainterVertices / 3;
 
-        /// <summary>Next custom DID in the 0x01FFxxxx / 0x02FFxxxx high sub-range (same strategy as <see cref="Services.CustomTextureStore.AllocateGid"/>).</summary>
+        /// <summary>Allocates a free custom DID in the requested record family's 0xXXFF0001..0xXXFFFFFF sub-range.</summary>
         public static uint AllocateNextId(uint rangeBase, IEnumerable<uint> existingIds) {
+            if (rangeBase == 0 || (rangeBase & 0x00FFFFFF) != 0)
+                throw new ArgumentOutOfRangeException(nameof(rangeBase), "Use a record family base such as 0x06000000.");
+            ArgumentNullException.ThrowIfNull(existingIds);
             uint customBase = rangeBase | 0x00FF0000;
-            uint maxExisting = existingIds
-                .Where(id => id >= customBase)
-                .DefaultIfEmpty(customBase)
-                .Max();
-            return maxExisting >= customBase ? maxExisting + 1 : customBase + 1;
+            uint last = rangeBase | 0x00FFFFFF;
+            // Legacy RenderSurface catalogs also contain synthetic 0xF6 preview IDs.
+            // Only records in this family can reserve this family's custom IDs.
+            var occupied = existingIds.Where(id => (id & 0xFF000000) == rangeBase && id > customBase).ToHashSet();
+            uint maxExisting = occupied.Count == 0 ? customBase : occupied.Max();
+            if (maxExisting < last)
+                return maxExisting + 1;
+            // The last ID can be occupied while earlier custom slots remain free.
+            // Iterate offsets rather than incrementing a DID that could overflow.
+            for (uint offset = 1; offset <= 0xFFFF; offset++) {
+                uint candidate = customBase | offset;
+                if (!occupied.Contains(candidate))
+                    return candidate;
+            }
+            throw new InvalidOperationException($"No custom record IDs remain in family 0x{rangeBase:X8}.");
         }
 
         public static bool TryBuild(string objText, uint surfaceDid, uint gfxObjId, uint setupId,
-            out GfxObj? gfxObj, out Setup? setup, out string? error) {
+            out GfxObj? gfxObj, out Setup? setup, out string? error,
+            ObjUpAxis upAxis = ObjUpAxis.ZUp, bool flipV = false, bool collision = true) {
+            gfxObj = null;
+            setup = null;
+            if (!ObjPartImport.TryParse(objText, false, out var mesh, out error) || mesh == null)
+                return false;
+            return TryConvert(mesh, surfaceDid, gfxObjId, setupId, out gfxObj, out setup, out error, upAxis, flipV, collision);
+        }
 
+        static bool TryConvert(ObjPartMesh mesh, uint surfaceDid, uint gfxObjId, uint setupId,
+            out GfxObj? gfxObj, out Setup? setup, out string? error, ObjUpAxis upAxis, bool flipV, bool collision) {
             gfxObj = null;
             setup = null;
             error = null;
-
-            if (!TryParseObj(objText, out var positions, out var normals, out var uvs, out var faces,
-                    out var faceSurfaceDids, out var hadAnyVt, out var parseErr)) {
-                error = parseErr;
+            if (mesh.TriangleCount > GfxObjMesh.MaxPackedTriangles) {
+                error = "This OBJ exceeds the single-mesh DAT count limit. Import through Object Debug to split it into parts.";
                 return false;
             }
-
-            if (faces.Count == 0) {
-                error = "OBJ has no faces.";
+            if (surfaceDid >> 24 != 8 || gfxObjId >> 24 != 1 || setupId >> 24 != 2) {
+                error = "Expected a 0x08 Surface, a 0x01 GfxObj and a 0x02 Setup ID.";
                 return false;
             }
+            ObjPartImport.ConvertUpAxis(mesh, upAxis);
+            if (flipV) ObjPartImport.FlipV(mesh);
+            ObjPartImport.ApplyMaterialSurfaces(mesh, null, surfaceDid);
 
-            FlattenFaceCornersToParallelArrays(positions, normals, uvs, faces, out var flatPos, out var flatNorm, out var flatUv, out var flatFaces);
-            ApplyPlanarUvIfNeeded(flatPos, flatUv, hadAnyVt);
-
-            // Propagate per-face surface DIDs through the flattening (faces are 1:1).
-            // If usemtl was present, faceSurfaceDids[i] holds the DID for original face i.
-            var flatSurfaceDids = new List<uint>(flatFaces.Count);
-            for (int i = 0; i < flatFaces.Count; i++)
-                flatSurfaceDids.Add(i < faceSurfaceDids.Count ? faceSurfaceDids[i] : surfaceDid);
-
+            var gfx = new GfxObj { Id = gfxObjId, Flags = collision ? (uint)GfxObjFlags.HasPhysics : 0 };
             try {
-                gfxObj = BuildGfxObj(gfxObjId, surfaceDid, flatPos, flatNorm, flatUv, flatFaces, flatSurfaceDids);
-                var (sphereOrigin, sphereRadius) = ComputeBoundingSphere(flatPos);
-                setup = BuildSinglePartSetup(setupId, gfxObjId, sphereOrigin, sphereRadius);
-                return true;
+                // Commit populates the serialized arrays and BSP bytes as well as the preview mesh.
+                GfxObjMesh.ReplaceTriangles(gfx, mesh.Positions, mesh.Normals, mesh.Uvs,
+                    mesh.SurfaceIndices, mesh.Surfaces, deduplicate: true);
             }
-            catch (Exception ex) {
+            catch (InvalidOperationException ex) {
                 error = ex.Message;
-                gfxObj = null;
-                setup = null;
                 return false;
             }
-        }
 
-        static Setup BuildSinglePartSetup(uint setupId, uint gfxObjId, Vector3 sphereOrigin, float sphereRadius) {
-            var af = new AnimationFrame(1) {
-                Frames = new List<Frame> {
-                    new() { Origin = Vector3.Zero, Orientation = Quaternion.Identity }
-                }
-            };
-
-            var setup = new Setup {
+            var (center, radius) = GfxObjMesh.BoundingSphere(gfx);
+            if (!float.IsFinite(radius)) {
+                error = "Mesh bounds exceed the DAT coordinate range. Scale the model down.";
+                return false;
+            }
+            setup = new Setup {
                 Id = setupId,
                 NumParts = 1,
-                Parts = new List<uint> { gfxObjId },
-                PlacementFrames = new Dictionary<Placement, AnimationFrame> {
-                    [Placement.Default] = af,
-                    [Placement.Resting] = CloneAnimationFrame(af),
+                Parts = [gfxObjId],
+                PlacementFrames = new() {
+                    [Placement.Default] = IdentityPose(),
+                    [Placement.Resting] = IdentityPose(),
                 },
-                SortingSphere = new Sphere { Origin = sphereOrigin, Radius = sphereRadius },
-                SelectionSphere = new Sphere { Origin = sphereOrigin, Radius = sphereRadius },
+                SortingSphere = new Sphere { Origin = center, Radius = radius },
+                SelectionSphere = new Sphere { Origin = center, Radius = radius },
             };
-            return setup;
-        }
-
-        static AnimationFrame CloneAnimationFrame(AnimationFrame src) {
-            var dst = new AnimationFrame(1) {
-                Frames = new List<Frame>()
-            };
-            foreach (var fr in src.Frames)
-                dst.Frames.Add(new Frame { Origin = fr.Origin, Orientation = fr.Orientation });
-            return dst;
-        }
-
-        static GfxObj BuildGfxObj(uint gfxObjId, uint fallbackSurfaceDid,
-            List<Vector3> pos, List<Vector3> norm, List<Vector2> uv,
-            List<(int i0, int i1, int i2)> triFaces,
-            List<uint>? perFaceSurfaceDids = null) {
-
-            // Build an ordered surface list from the per-face DIDs (or use the single fallback).
-            var surfaceList = new List<uint>();
-            var surfaceIndexMap = new Dictionary<uint, int>();
-            if (perFaceSurfaceDids != null) {
-                foreach (var did in perFaceSurfaceDids) {
-                    if (!surfaceIndexMap.ContainsKey(did)) {
-                        surfaceIndexMap[did] = surfaceList.Count;
-                        surfaceList.Add(did);
-                    }
-                }
-            }
-            if (surfaceList.Count == 0) {
-                surfaceList.Add(fallbackSurfaceDid);
-                surfaceIndexMap[fallbackSurfaceDid] = 0;
-            }
-
-            var gfx = new GfxObj {
-                Id = gfxObjId,
-                Surfaces = surfaceList,
-            };
-
-            var verts = new Dictionary<ushort, SWVertex>();
-            ushort nextId = 0;
-
-            ushort GetOrAddVertex(Vector3 p, Vector3 n, Vector2 t) {
-                foreach (var (id, v) in verts) {
-                    if (Vector3.DistanceSquared(v.Origin, p) < 1e-12f
-                        && Vector3.DistanceSquared(v.Normal, n) < 1e-12f
-                        && v.UVs.Count > 0
-                        && MathF.Abs(v.UVs[0].U - t.X) < 1e-6f
-                        && MathF.Abs(v.UVs[0].V - t.Y) < 1e-6f) {
-                        return id;
-                    }
-                }
-                var nv = new SWVertex {
-                    Origin = p,
-                    Normal = Vector3.Normalize(n),
-                    UVs = new List<Vec2Duv> { new() { U = t.X, V = t.Y } }
-                };
-                if (nextId == ushort.MaxValue)
-                    throw new InvalidOperationException("Too many unique vertices (ushort overflow).");
-                verts[nextId] = nv;
-                return nextId++;
-            }
-
-            var polys = new Dictionary<ushort, Polygon>();
-            ushort polyKey = 0;
-
-            for (int fi = 0; fi < triFaces.Count; fi++) {
-                var (ia, ib, ic) = triFaces[fi];
-                var pa = pos[ia];
-                var pb = pos[ib];
-                var pc = pos[ic];
-                var na = ia < norm.Count ? norm[ia] : ComputeFlatNormal(pa, pb, pc);
-                var nb = ib < norm.Count ? norm[ib] : na;
-                var nc = ic < norm.Count ? norm[ic] : na;
-                var ua = ia < uv.Count ? uv[ia] : Vector2.Zero;
-                var ub = ib < uv.Count ? uv[ib] : Vector2.Zero;
-                var uc = ic < uv.Count ? uv[ic] : Vector2.Zero;
-
-                ushort ida = GetOrAddVertex(pa, na, ua);
-                ushort idb = GetOrAddVertex(pb, nb, ub);
-                ushort idc = GetOrAddVertex(pc, nc, uc);
-
-                uint faceDid = (perFaceSurfaceDids != null && fi < perFaceSurfaceDids.Count)
-                    ? perFaceSurfaceDids[fi]
-                    : fallbackSurfaceDid;
-                int surfIdx = surfaceIndexMap[faceDid];
-
-                var poly = new Polygon {
-                    VertexIds = new List<ushort> { ida, idb, idc },
-                    PosSurface = (short)surfIdx,
-                    NegSurface = -1,
-                    PosUVIndices = new List<byte> { 0, 0, 0 },
-                    Stippling = StipplingType.Positive,
-                    SidesType = (int)CullMode.Clockwise,
-                };
-                polys[polyKey++] = poly;
-            }
-
-            gfx.VertexArray = new VertexArray {
-                VertexType = VertexType.CSWVertexType,
-                Vertices = verts,
-            };
-            gfx.Polygons = polys;
-            gfx.SortCenter = Vector3.Zero;
-
-            BspGenerator.Build(gfx);
-
-            return gfx;
-        }
-
-        /// <summary>
-        /// Computes a tight bounding sphere origin (AABB center) and radius for the given vertex positions.
-        /// Used to set <see cref="Setup.SortingSphere"/> and <see cref="Setup.SelectionSphere"/>.
-        /// </summary>
-        static (Vector3 origin, float radius) ComputeBoundingSphere(IReadOnlyList<Vector3> positions) {
-            if (positions.Count == 0) return (Vector3.Zero, 1f);
-            var min = positions[0];
-            var max = positions[0];
-            for (int i = 1; i < positions.Count; i++) {
-                min = Vector3.Min(min, positions[i]);
-                max = Vector3.Max(max, positions[i]);
-            }
-            var center = (min + max) * 0.5f;
-            float radius = 0f;
-            foreach (var p in positions)
-                radius = MathF.Max(radius, Vector3.Distance(center, p));
-            return (center, MathF.Max(radius, 0.01f));
-        }
-
-        static Vector3 ComputeFlatNormal(Vector3 a, Vector3 b, Vector3 c) {
-            var e1 = b - a;
-            var e2 = c - a;
-            var n = Vector3.Cross(e1, e2);
-            var len = n.Length();
-            return len > 1e-8f ? n / len : Vector3.UnitY;
-        }
-
-        static bool TryParseObj(string text,
-            out List<Vector3> positions,
-            out List<Vector3> normals,
-            out List<Vector2> texCoords,
-            out List<(int, int, int)> triangles,
-            out List<uint> faceSurfaceDids,
-            out bool hadAnyVt,
-            out string? error) {
-
-            positions = new List<Vector3>();
-            normals = new List<Vector3>();
-            texCoords = new List<Vector2>();
-            triangles = new List<(int, int, int)>();
-            faceSurfaceDids = new List<uint>();
-            hadAnyVt = false;
-            error = null;
-
-            uint currentSurfaceDid = 0;
-            bool hasUsemtl = false;
-
-            var inv = CultureInfo.InvariantCulture;
-            using var reader = new StringReader(text);
-            string? line;
-            while ((line = reader.ReadLine()) != null) {
-                line = line.Trim();
-                if (line.Length == 0 || line[0] == '#') continue;
-
-                if (line.StartsWith("usemtl ", StringComparison.Ordinal)) {
-                    var mtlName = line.Substring(7).Trim();
-                    if (TryParseSurfaceDidFromMtl(mtlName, out var did)) {
-                        currentSurfaceDid = did;
-                        hasUsemtl = true;
-                    }
-                    continue;
-                }
-
-                if (line.StartsWith("v ", StringComparison.Ordinal)) {
-                    var p = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                    if (p.Length < 4) continue;
-                    positions.Add(new Vector3(
-                        float.Parse(p[1], inv), float.Parse(p[2], inv), float.Parse(p[3], inv)));
-                }
-                else if (line.StartsWith("vn ", StringComparison.Ordinal)) {
-                    var p = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                    if (p.Length < 4) continue;
-                    normals.Add(Vector3.Normalize(new Vector3(
-                        float.Parse(p[1], inv), float.Parse(p[2], inv), float.Parse(p[3], inv))));
-                }
-                else if (line.StartsWith("vt ", StringComparison.Ordinal)) {
-                    var p = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                    if (p.Length < 3) continue;
-                    hadAnyVt = true;
-                    texCoords.Add(new Vector2(float.Parse(p[1], inv), float.Parse(p[2], inv)));
-                }
-                else if (line.StartsWith("f ", StringComparison.Ordinal)) {
-                    var p = line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries);
-                    if (p.Length < 4) continue;
-
-                    var corners = new List<(int vi, int vti, int vni)>();
-                    for (int i = 1; i < p.Length; i++) {
-                        var part = p[i].Split('/');
-                        int vi = ParseObjIndex(part[0], positions.Count);
-                        int vti = part.Length > 1 && part[1].Length > 0 ? ParseObjIndex(part[1], texCoords.Count) : -1;
-                        int vni = part.Length > 2 && part[2].Length > 0 ? ParseObjIndex(part[2], normals.Count) : -1;
-                        corners.Add((vi, vti, vni));
-                    }
-
-                    if (corners.Count < 3) continue;
-
-                    var expandedPos = new List<Vector3>();
-                    var expandedNorm = new List<Vector3>();
-                    var expandedUv = new List<Vector2>();
-
-                    foreach (var (vi, vti, vni) in corners) {
-                        if (vi < 0 || vi >= positions.Count) {
-                            error = "Face references invalid vertex index.";
-                            return false;
-                        }
-                        expandedPos.Add(positions[vi]);
-                        expandedNorm.Add(vni >= 0 && vni < normals.Count ? normals[vni] : Vector3.UnitY);
-                        expandedUv.Add(vti >= 0 && vti < texCoords.Count ? texCoords[vti] : Vector2.Zero);
-                    }
-
-                    for (int k = 2; k < expandedPos.Count; k++) {
-                        int baseIdx = positions.Count;
-                        positions.Add(expandedPos[0]);
-                        positions.Add(expandedPos[k - 1]);
-                        positions.Add(expandedPos[k]);
-                        normals.Add(expandedNorm[0]);
-                        normals.Add(expandedNorm[k - 1]);
-                        normals.Add(expandedNorm[k]);
-                        texCoords.Add(expandedUv[0]);
-                        texCoords.Add(expandedUv[k - 1]);
-                        texCoords.Add(expandedUv[k]);
-                        triangles.Add((baseIdx, baseIdx + 1, baseIdx + 2));
-                        if (hasUsemtl)
-                            faceSurfaceDids.Add(currentSurfaceDid);
-                    }
-                }
-            }
-
-            if (!hasUsemtl)
-                faceSurfaceDids.Clear();
-
-            if (positions.Count == 0) {
-                error = "OBJ has no vertices.";
-                return false;
-            }
-
+            gfxObj = gfx;
             return true;
         }
 
-        /// <summary>Parses surface DID from material names like "surface_0x08000001".</summary>
-        static bool TryParseSurfaceDidFromMtl(string mtlName, out uint did) {
-            did = 0;
-            const string prefix = "surface_0x";
-            if (mtlName.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
-                return uint.TryParse(mtlName.AsSpan(prefix.Length), NumberStyles.HexNumber, CultureInfo.InvariantCulture, out did);
-            const string prefixNohex = "surface_";
-            if (mtlName.StartsWith(prefixNohex, StringComparison.OrdinalIgnoreCase))
-                return uint.TryParse(mtlName.AsSpan(prefixNohex.Length), NumberStyles.Integer, CultureInfo.InvariantCulture, out did);
-            return false;
+        public sealed record ProjectImport(IReadOnlyList<GfxObj> Meshes, Setup Setup, IReadOnlyList<uint> ReplacedSurfaces, int GeneratedUvs);
+
+        /// <summary>Checks every referenced surface and both native records before changing the project.</summary>
+        public static ProjectImport ImportToProject(string text, uint defaultSurface,
+            IDatReaderWriter dats, PortalDatDocument portal, ObjUpAxis? upAxis, bool convertTextureV, bool collision,
+            bool replaceMissingSurfaces = false) {
+            if (!ObjPartImport.TryParse(text, false, out var parsed, out var error) || parsed == null)
+                throw new InvalidDataException(error ?? "Cannot read this OBJ.");
+            bool HasSurface(uint id) =>
+                (portal.TryGetEntry<Surface>(id, out var surface) && surface != null)
+                || (dats.TryGet<Surface>(id, out var original) && original != null);
+            var replaced = new List<uint>();
+            for (int slot = 0; slot < parsed.Surfaces.Count; slot++) {
+                uint id = parsed.Surfaces[slot];
+                if (id == 0 || HasSurface(id)) continue;
+                if (!replaceMissingSurfaces)
+                    throw new InvalidDataException($"Missing Surface 0x{id:X8}. Correct the material or enable fallback for missing surfaces.");
+                replaced.Add(id);
+                // An unresolved slot will be merged with the default by ApplyMaterialSurfaces.
+                parsed.Surfaces[slot] = 0;
+            }
+            if ((parsed.Surfaces.Count == 0 || parsed.Surfaces.Contains(0)) &&
+                (defaultSurface >> 24 != 8 || !HasSurface(defaultSurface)))
+                throw new InvalidDataException($"Choose an existing fallback Surface. 0x{defaultSurface:X8} is unavailable.");
+            var occupied = dats.ListFileIds(DatArchive.Portal).Concat(portal.GetEntryIds())
+                .Where(id => id >> 24 is 1 or 2).ToHashSet();
+            var usedMeshes = occupied.Where(id => id >> 24 == 1 && id > 0x01FF0000).ToHashSet();
+            uint setupId = AllocateNextId(0x02000000, occupied);
+            var axis = upAxis ?? ObjPartImport.DetectUpAxis(text);
+            bool flip = convertTextureV && (axis == ObjUpAxis.YUp || ObjPartImport.UsesBottomOriginTextureV(text));
+            var savedMeshes = new List<GfxObj>();
+            var setup = new Setup { Id = setupId };
+            foreach (var part in Split(parsed)) {
+                uint gfxId = AllocateNextId(0x01000000, usedMeshes);
+                usedMeshes.Add(gfxId);
+                if (!TryConvert(part, defaultSurface, gfxId, setupId, out var mesh, out _, out error, axis, flip, collision)
+                    || mesh == null)
+                    throw new InvalidDataException(error ?? "Cannot build this OBJ.");
+                // The project cache uses the retail codec even in DM projects.
+                var saved = DatNativeRecords.Unpack<GfxObj>(DatNativeRecords.Pack(mesh));
+                if (saved.Polygons.Count != mesh.Polygons.Count ||
+                    saved.VertexArray.Vertices.Count != mesh.VertexArray.Vertices.Count ||
+                    saved.PhysicsPolygons.Count != mesh.PhysicsPolygons.Count ||
+                    !saved.Surfaces.SequenceEqual(mesh.Surfaces))
+                    throw new InvalidDataException("DAT round trip changed the imported mesh.");
+                if (dats.Mode == DatProjectMode.LegacyPreTod && !LegacyModelWriter.TryEncodeGfxObj(saved, out _, out error))
+                    throw new InvalidDataException(error);
+                savedMeshes.Add(saved);
+                setup.Parts.Add(gfxId);
+            }
+            setup.NumParts = (uint)savedMeshes.Count;
+            setup.PlacementFrames[Placement.Resting] = IdentityPose(savedMeshes.Count);
+            setup.PlacementFrames[Placement.Default] = IdentityPose(savedMeshes.Count);
+            var byId = savedMeshes.ToDictionary(m => m.Id);
+            ObjMonsterImport.GrowSpheres(setup, id => byId[id]);
+            if (!float.IsFinite(setup.SortingSphere.Radius))
+                throw new InvalidDataException("Mesh bounds exceed the DAT coordinate range. Scale the model down.");
+            var savedSetup = DatNativeRecords.Unpack<Setup>(DatNativeRecords.Pack(setup));
+            if (!savedSetup.Parts.SequenceEqual(setup.Parts))
+                throw new InvalidDataException("DAT round trip changed the imported Setup.");
+            if (dats.Mode == DatProjectMode.LegacyPreTod && !LegacyModelWriter.TryEncodeSetup(savedSetup, out _, out error))
+                throw new InvalidDataException(error);
+            foreach (var saved in savedMeshes) portal.SetEntry(saved.Id, saved);
+            portal.SetEntry(setupId, savedSetup);
+            return new ProjectImport(savedMeshes, savedSetup, replaced, parsed.GeneratedUvCount);
         }
 
-        /// <summary>
-        /// Face indices refer into mixed-length OBJ buffers (e.g. many <c>v</c> but no <c>vt</c>).
-        /// Copy each referenced corner into parallel lists so position/normal/UV share one index space.
-        /// </summary>
-        static void FlattenFaceCornersToParallelArrays(
-            IReadOnlyList<Vector3> positions,
-            IReadOnlyList<Vector3> normals,
-            IReadOnlyList<Vector2> texCoords,
-            IReadOnlyList<(int a, int b, int c)> faces,
-            out List<Vector3> outPos,
-            out List<Vector3> outNorm,
-            out List<Vector2> outUv,
-            out List<(int, int, int)> outFaces) {
-
-            int triCount = faces.Count;
-            var pos = new List<Vector3>(triCount * 3);
-            var norm = new List<Vector3>(triCount * 3);
-            var uv = new List<Vector2>(triCount * 3);
-            var facesOut = new List<(int, int, int)>(triCount);
-            int next = 0;
-
-            foreach (var (ia, ib, ic) in faces) {
-                void AddCorner(int i) {
-                    pos.Add(positions[i]);
-                    if (i < normals.Count)
-                        norm.Add(normals[i]);
-                    else
-                        norm.Add(Vector3.UnitY);
-                    if (i < texCoords.Count)
-                        uv.Add(texCoords[i]);
-                    else
-                        uv.Add(Vector2.Zero);
-                }
-
-                AddCorner(ia);
-                AddCorner(ib);
-                AddCorner(ic);
-                facesOut.Add((next, next + 1, next + 2));
-                next += 3;
+        static IEnumerable<ObjPartMesh> Split(ObjPartMesh source) {
+            if (source.TriangleCount <= TrianglesPerPart) {
+                yield return source;
+                yield break;
             }
-
-            outPos = pos;
-            outNorm = norm;
-            outUv = uv;
-            outFaces = facesOut;
-        }
-
-        /// <summary>
-        /// DCC exports often omit <c>vt</c>; portal CSW vertices need UVs. Uses axis-aligned planar mapping on the two largest AABB axes.
-        /// </summary>
-        static void ApplyPlanarUvIfNeeded(IReadOnlyList<Vector3> positions, IList<Vector2> texCoords, bool fileHadVtLines) {
-            if (positions.Count == 0 || texCoords.Count != positions.Count)
-                return;
-
-            bool allZero = true;
-            for (int i = 0; i < texCoords.Count; i++) {
-                if (MathF.Abs(texCoords[i].X) > 1e-8f || MathF.Abs(texCoords[i].Y) > 1e-8f) {
-                    allZero = false;
-                    break;
-                }
-            }
-
-            if (fileHadVtLines && !allZero)
-                return;
-
-            Vector3 min = positions[0], max = positions[0];
-            for (int i = 1; i < positions.Count; i++) {
-                min = Vector3.Min(min, positions[i]);
-                max = Vector3.Max(max, positions[i]);
-            }
-
-            Vector3 size = max - min;
-            var axes = new[] {
-                (0, size.X),
-                (1, size.Y),
-                (2, size.Z),
-            };
-            Array.Sort(axes, (x, y) => y.Item2.CompareTo(x.Item2));
-            int axisU = axes[0].Item1;
-            int axisV = axes[1].Item1;
-            float spanU = MathF.Max(axes[0].Item2, 1e-8f);
-            float spanV = MathF.Max(axes[1].Item2, 1e-8f);
-            float minU = GetAxisComponent(min, axisU);
-            float minV = GetAxisComponent(min, axisV);
-
-            for (int i = 0; i < positions.Count; i++) {
-                float u = (GetAxisComponent(positions[i], axisU) - minU) / spanU;
-                float v = (GetAxisComponent(positions[i], axisV) - minV) / spanV;
-                texCoords[i] = new Vector2(u, v);
+            for (int first = 0; first < source.Positions.Count; first += TrianglesPerPart * 3) {
+                int count = Math.Min(TrianglesPerPart * 3, source.Positions.Count - first);
+                var part = new ObjPartMesh();
+                part.Positions.AddRange(source.Positions.GetRange(first, count));
+                part.Normals.AddRange(source.Normals.GetRange(first, count));
+                part.Uvs.AddRange(source.Uvs.GetRange(first, count));
+                part.SurfaceIndices.AddRange(source.SurfaceIndices.GetRange(first, count));
+                part.Surfaces.AddRange(source.Surfaces);
+                yield return part;
             }
         }
 
-        static float GetAxisComponent(Vector3 p, int axis) =>
-            axis == 0 ? p.X : axis == 1 ? p.Y : p.Z;
-
-        static int ParseObjIndex(string s, int count) {
-            if (string.IsNullOrEmpty(s)) return -1;
-            if (!int.TryParse(s, NumberStyles.Integer, CultureInfo.InvariantCulture, out var idx))
-                return -1;
-            if (idx < 0)
-                return count + idx;
-            return idx - 1;
-        }
-
+        static SetupPlacement IdentityPose(int count = 1) => new() {
+            HookData = new byte[4],
+            Frames = Enumerable.Range(0, count).Select(_ => new Frame {
+                Origin = System.Numerics.Vector3.Zero, Orientation = System.Numerics.Quaternion.Identity,
+            }).ToList(),
+        };
     }
 }

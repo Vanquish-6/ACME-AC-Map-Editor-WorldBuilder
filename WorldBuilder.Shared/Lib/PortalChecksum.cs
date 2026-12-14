@@ -27,6 +27,19 @@ namespace WorldBuilder.Shared.Lib {
             return partialSum + checksum;
         }
 
+        // Each non-final chunk must end at a word boundary. Chunk length
+        // contributions (size << 16) add up modulo 2^32 just like a single call.
+        public static int CalcStreamChecksum32(Stream input) {
+            var buffer = new byte[1024 * 1024];
+            int total = 0;
+            int count;
+            do {
+                count = input.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
+                total = unchecked(total + CalcChecksum32(buffer.AsSpan(0, count)));
+            } while (count == buffer.Length);
+            return total;
+        }
+
         public static int CalcChecksum32(byte[]? data) {
             if (data == null || data.Length == 0)
                 return 0;

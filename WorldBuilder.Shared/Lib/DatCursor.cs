@@ -104,13 +104,31 @@ public sealed class DatBinWriter {
                     Align(4);
                 }
                 break;
-            case AC1LegacyPStringBase<byte>:
-            case AC1LegacyPStringBase<char>:
-                WriteUInt16(0);
+            case LandDefs land:
+                if (land.LandHeightTable.Length != 256)
+                    throw new InvalidDataException("Region LandDefs requires exactly 256 heights.");
+                WriteUInt32(land.NumBlockLength);
+                WriteUInt32(land.NumBlockWidth);
+                WriteSingle(land.SquareLength);
+                WriteUInt32(land.LblockLength);
+                WriteUInt32(land.VertexPerCell);
+                WriteSingle(land.MaxObjHeight);
+                WriteSingle(land.SkyHeight);
+                WriteSingle(land.RoadWidth);
+                foreach (var height in land.LandHeightTable) WriteSingle(height);
+                break;
+            case AC1LegacyPStringBase<byte> text:
+                WriteUInt16(checked((ushort)text.Value.Length));
+                WriteBytes(System.Text.Encoding.Latin1.GetBytes(text.Value));
+                Align(4);
+                break;
+            case AC1LegacyPStringBase<char> text:
+                WriteUInt16(checked((ushort)text.Value.Length));
+                WriteBytes(System.Text.Encoding.Unicode.GetBytes(text.Value));
                 Align(4);
                 break;
             default:
-                break;
+                throw new NotSupportedException($"Unsupported DAT cursor item {typeof(T).Name}.");
         }
     }
 

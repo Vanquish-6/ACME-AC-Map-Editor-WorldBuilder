@@ -12,13 +12,14 @@ public sealed class DatArchiveSession : IDatReaderWriter {
     private readonly IDatReaderWriter _inner;
 
     public DatArchiveSession(IDatReaderWriter inner, DatArchive archive) {
-        _inner = inner;
+        _inner = inner is DatArchiveSession session ? session._inner : inner;
         Archive = archive;
         Tree = new DatCatalogTree(this);
         Iteration = new DatIterationInfo(this);
     }
 
     public DatArchive Archive { get; }
+    internal DefaultDatReaderWriter? Retail => _inner is DefaultDatReaderWriter { Mode: DatProjectMode.Retail } reader ? reader : null;
     public DatCatalogTree Tree { get; }
     public DatIterationInfo Iteration { get; }
     public int CurrentIteration => _inner.GetIteration(Archive);
@@ -57,11 +58,14 @@ public sealed class DatArchiveSession : IDatReaderWriter {
     }
 
     public bool TryWriteFileBytes(uint id, byte[] bytes, int length, int iteration) {
-        _ = length;
-        return _inner.TryWriteFileBytes(Archive, id, bytes, iteration);
+        return DatByteAccess.Write(_inner, Archive, id, bytes, length, iteration);
     }
 
     public bool TryWriteFileBytes(uint id, byte[] bytes, int length, DatBTreeFile? template) {
+        if (template != null && Retail is { } reader) {
+            if ((uint)length > (uint)bytes.Length) return false;
+            return reader.TryWriteWithTemplate(Archive, id, length == bytes.Length ? bytes : bytes[..length], template);
+        }
         int iteration = template?.Iteration ?? CurrentIteration;
         return TryWriteFileBytes(id, bytes, length, iteration);
     }
@@ -70,7 +74,9 @@ public sealed class DatArchiveSession : IDatReaderWriter {
         _inner.TrySave(file, iteration);
 
     public bool TryWriteFile<T>(T file, DatBTreeFile? template) where T : class, IDatRecord, new() =>
-        _inner.TrySave(file, template?.Iteration ?? CurrentIteration);
+        template != null && Retail is { } reader
+            ? reader.TrySaveWithTemplate(file, template)
+            : _inner.TrySave(file, template?.Iteration ?? CurrentIteration);
 
     public void Dispose() { }
 }
@@ -81,11 +87,15 @@ public sealed class DatIterationInfo {
     public int CurrentIteration => _session.CurrentIteration;
 }
 
-/// <summary>Id-only catalog row. Native writes do not expose btree offset/flags.</summary>
+internal readonly record struct DatRecordTemplate(ushort Version, ushort? Flags, uint? Date);
+
+/// <summary>Snapshot of one catalog row. Offset and size describe the source, never the write target.</summary>
 public sealed class DatBTreeFile {
     public uint Id { get; set; }
     public int Iteration { get; set; }
-    public int Version { get => Iteration; set => Iteration = value; }
+    public ushort Version { get; set; }
+    public ushort? Flags { get; set; }
+    public uint? Date { get; set; }
     public uint Offset { get; set; }
     public uint Size { get; set; }
 }
@@ -97,19 +107,29 @@ public sealed class DatCatalogTree : IEnumerable<DatBTreeFile> {
 
     public bool HasFile(uint id) => _session.HasFile(id);
 
+    private static DatBTreeFile Row(uint id, int iteration, IReadOnlyDictionary<uint, LegacyDatFileEntry>? entries) {
+        if (entries == null) return new DatBTreeFile { Id = id, Iteration = iteration };
+        if (!entries.TryGetValue(id, out var entry))
+            throw new InvalidDataException($"Native record 0x{id:X8} is missing from the physical catalog.");
+        return new DatBTreeFile {
+            Id = id, Version = entry.Version, Iteration = entry.Iteration, Flags = entry.Flags,
+            Date = entry.Date, Offset = entry.Offset, Size = entry.Size
+        };
+    }
+
     public bool TryGetFile(uint id, out DatBTreeFile file) {
         if (!_session.HasFile(id)) {
             file = null!;
             return false;
         }
 
-        file = new DatBTreeFile { Id = id, Iteration = _session.CurrentIteration };
+        var entries = _session.Retail?.ReadCatalog(_session.Archive, id);
+        file = Row(id, entries == null ? _session.CurrentIteration : 0, entries);
         return true;
     }
 
     public bool TryDelete(uint id, out DatBTreeFile file) {
-        file = new DatBTreeFile { Id = id, Iteration = _session.CurrentIteration };
-        if (!_session.HasFile(id)) {
+        if (!TryGetFile(id, out file)) {
             return false;
         }
 
@@ -118,9 +138,12 @@ public sealed class DatCatalogTree : IEnumerable<DatBTreeFile> {
     }
 
     public IEnumerator<DatBTreeFile> GetEnumerator() {
-        int iteration = _session.CurrentIteration;
-        foreach (uint id in _session.ListFileIds(_session.Archive)) {
-            yield return new DatBTreeFile { Id = id, Iteration = iteration };
+        var ids = _session.ListFileIds(_session.Archive);
+        if (ids.Length == 0) yield break;
+        var entries = _session.Retail?.ReadCatalog(_session.Archive);
+        int iteration = entries == null ? _session.CurrentIteration : 0;
+        foreach (uint id in ids) {
+            yield return Row(id, iteration, entries);
         }
     }
 

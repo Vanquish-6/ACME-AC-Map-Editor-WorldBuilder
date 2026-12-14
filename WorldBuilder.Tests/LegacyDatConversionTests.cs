@@ -1672,17 +1672,24 @@ namespace WorldBuilder.Tests {
                 var keepIds = LegacyDatFullDmPortalKeeper.CollectKeepIds(outputDir, retailSeed, targets, policy);
                 var uiShellIds = LegacyDatRetailUiShellCollector.CollectPortalIds(seed);
                 var highresShellIds = LegacyDatRetailHighresShellCollector.CollectPortalIds(seed);
+                // The output fixture is a copy of the retail seed. Some
+                // high-res textures also belong to the character creation
+                // models. Those are required by the shell even if no layout
+                // image references them directly.
+                var characterIds = LegacyDatDmClientShellCollector.CollectPortalIds(seed);
                 var highresWorldOnlyIds = highresShellIds
                     .Except(uiShellIds)
+                    .Except(characterIds)
                     .Where(id => (id >> 24) is 0x01 or 0x02 or 0x05 or 0x08)
                     .ToArray();
+                Assert.All(highresShellIds.Intersect(characterIds), id => Assert.Contains(id, keepIds));
 
                 Assert.Contains(LegacyDatRetailClientShellCollector.CharGenId, keepIds);
                 Assert.Contains(0x02000001u, keepIds);
                 Assert.Contains(LegacyDatPortalFileIds.Iteration, keepIds);
                 Assert.True(uiShellIds.All(keepIds.Contains));
                 Assert.NotEmpty(highresWorldOnlyIds);
-                Assert.All(highresWorldOnlyIds.Take(128), id => Assert.DoesNotContain(id, keepIds));
+                Assert.All(highresWorldOnlyIds, id => Assert.DoesNotContain(id, keepIds));
             }
             finally {
                 Directory.Delete(root, recursive: true);
@@ -1958,6 +1965,7 @@ namespace WorldBuilder.Tests {
                     var uiShellIds = LegacyDatRetailUiShellCollector.CollectPortalIds(seed);
                     highresOnlySurfaceTextureId = LegacyDatRetailHighresShellCollector.CollectPortalIds(seed)
                         .Except(uiShellIds)
+                        .Except(LegacyDatDmClientShellCollector.CollectPortalIds(seed))
                         .First(id => (id >> 24) == 0x05);
                 }
 
@@ -2313,7 +2321,7 @@ namespace WorldBuilder.Tests {
         }
 
         [Fact]
-        public void ClientDatRepair_FullDmPreservesDmUiShellPortalBytesWhenConnectionShellEnabled() {
+        public void ClientDatRepair_FullDmPreservesWorldMeshAndRestoresConnectionImage() {
             string retailSeed = @"C:\Users\chris\Downloads\ac-updates";
             if (!File.Exists(Path.Combine(retailSeed, "client_portal.dat"))) {
                 return;
@@ -2328,7 +2336,9 @@ namespace WorldBuilder.Tests {
                     File.Copy(Path.Combine(retailSeed, datFile), Path.Combine(outputDir, datFile), overwrite: true);
                 }
 
-                uint uiShellGfxId;
+                uint worldMeshId;
+                uint imageId;
+                byte[] originalImage;
                 byte[] retailBytes;
                 byte[] dmBytes;
                 using (var seed = new DefaultDatReaderWriter(
@@ -2336,14 +2346,22 @@ namespace WorldBuilder.Tests {
                     DatAccessType.Read,
                     FileCachingStrategy.Never,
                     IndexCachingStrategy.OnDemand)) {
-                    uiShellGfxId = LegacyDatRetailUiShellCollector.CollectPortalIds(seed.Local()!, seed)
-                        .First(id => (id >> 24) == 0x01);
-                    Assert.True(seed.TryGetFileBytes(DatArchive.Portal, uiShellGfxId, out retailBytes, autoDecompress: false));
+                    // The login shell uses images and materials. The original
+                    // test looked for a 0x01 mesh in an image-only filter and
+                    // never reached the repair operation.
+                    var ui = LegacyDatRetailUiShellCollector.CollectPortalIds(seed.Local(), seed);
+                    imageId = ui.First(id => (id >> 24) == 0x06);
+                    Assert.True(seed.TryGetFileBytes(DatArchive.Portal, imageId, out originalImage));
+                    var characters = LegacyDatRetailClientShellCollector.CollectPortalIds(seed);
+                    worldMeshId = seed.GetAllIdsOfType<GfxObj>().First(id => !characters.Contains(id) && !ui.Contains(id));
+                    Assert.True(seed.TryGetFileBytes(DatArchive.Portal, worldMeshId, out retailBytes, autoDecompress: false));
                     Assert.NotNull(retailBytes);
                 }
 
                 dmBytes = retailBytes.ToArray();
-                dmBytes[0] ^= 0x5A;
+                dmBytes[^1] ^= 1;
+                byte[] changedImage = originalImage.ToArray();
+                changedImage[^1] ^= 1;
 
                 using (var writer = new DefaultDatReaderWriter(
                     outputDir,
@@ -2354,9 +2372,11 @@ namespace WorldBuilder.Tests {
                     Assert.True(
                         LegacyDatPortalCatalogDeduplicator.TryReplacePortalPayload(
                             writer,
-                            uiShellGfxId,
+                            worldMeshId,
                             dmBytes,
                             iteration));
+                    Assert.True(LegacyDatPortalCatalogDeduplicator.TryReplacePortalPayload(
+                        writer, imageId, changedImage, iteration));
                 }
 
                 var policy = LegacyDatExportPolicy.FromPreset(LegacyDatExportPreset.FullDm);
@@ -2372,9 +2392,11 @@ namespace WorldBuilder.Tests {
                     DatAccessType.Read,
                     FileCachingStrategy.Never,
                     IndexCachingStrategy.OnDemand);
-                Assert.True(verify.TryGetFileBytes(DatArchive.Portal, uiShellGfxId, out byte[]? finalBytes, autoDecompress: false));
+                Assert.True(verify.TryGetFileBytes(DatArchive.Portal, worldMeshId, out byte[]? finalBytes, autoDecompress: false));
                 Assert.NotNull(finalBytes);
                 Assert.Equal(dmBytes, finalBytes);
+                Assert.True(verify.TryGetFileBytes(DatArchive.Portal, imageId, out var restored));
+                Assert.Equal(originalImage, restored);
             }
             finally {
                 Directory.Delete(root, recursive: true);
@@ -2612,7 +2634,7 @@ namespace WorldBuilder.Tests {
             uint syntheticRenderSurfaceId = LegacyDatDecoders.CreateSyntheticRenderSurfaceId(0x05000042u);
 
             bool ok = LegacyDatDecoders.TryDecodeSurfaceTexture(
-                BuildLegacySurfaceTextureBytes(includeExtraMip: true),
+                BuildLegacySurfaceTextureBytes(includePadding: true),
                 LegacyDatVersion.DarkMajesty,
                 syntheticRenderSurfaceId,
                 out var surfaceTexture,
@@ -2623,7 +2645,8 @@ namespace WorldBuilder.Tests {
             Assert.NotNull(renderSurface);
             Assert.Equal(syntheticRenderSurfaceId, (uint)surfaceTexture!.Textures[0]);
             Assert.Equal(syntheticRenderSurfaceId, renderSurface!.Id);
-            Assert.Equal(new byte[] { 3, 0, 9, 0, 11, 0 }, renderSurface.SourceData);
+            Assert.Equal(new byte[] { 3, 0, 9, 0 }, renderSurface.SourceData);
+            Assert.Equal(0x04000077u, renderSurface.DefaultPaletteId);
 
             LegacyDatConversionService.RemapSurfaceTextureRenderSurfaceIdsForRetail(surfaceTexture);
             LegacyDatConversionService.RemapRenderSurfaceForRetail(renderSurface);
@@ -2634,7 +2657,8 @@ namespace WorldBuilder.Tests {
             Assert.Equal(retailRenderSurfaceId, LegacyDatConversionService.ConvertRenderSurfaceIdToRetail(syntheticRenderSurfaceId));
             Assert.False(LegacyDatReader.IsSyntheticRenderSurfaceId(retailRenderSurfaceId));
             Assert.Equal(0x04000077u, renderSurface.DefaultPaletteId);
-            Assert.Equal(new byte[] { 24, 0, 72, 0 }, renderSurface.SourceData);
+            // INDEX16 widens the values. Both clients use direct palette indices.
+            Assert.Equal(new byte[] { 3, 0, 9, 0 }, renderSurface.SourceData);
         }
 
         [Fact]
@@ -2790,7 +2814,7 @@ namespace WorldBuilder.Tests {
             return entries.ToArray();
         }
 
-        private static byte[] BuildLegacySurfaceTextureBytes(bool includeExtraMip = false) {
+        private static byte[] BuildLegacySurfaceTextureBytes(bool includePadding = false) {
             var buffer = new byte[64];
             var writer = new DatBinWriter(buffer);
             writer.WriteUInt32(0x05000042);
@@ -2799,10 +2823,12 @@ namespace WorldBuilder.Tests {
             writer.WriteInt32(1);
             writer.WriteByte(3);
             writer.WriteByte(9);
-            if (includeExtraMip) {
-                writer.WriteByte(11);
-            }
+            // The palette immediately follows the last INDEX8 pixel.
             writer.WriteUInt32(0x04000077);
+            if (includePadding) {
+                writer.WriteByte(11);
+                writer.WriteByte(22);
+            }
             return buffer.AsSpan(0, writer.Offset).ToArray();
         }
 
@@ -2975,58 +3001,45 @@ namespace WorldBuilder.Tests {
             writer.WriteSingle(v);
         }
 
-        private static void WriteDarkMajestyDat(string path, IReadOnlyList<(uint Id, byte[] Payload)> entries, int iteration = 8) {
-            const int HeaderOffset = 0x12C;
-            const int RootOffset = 0x200;
-            const int BlockSize = 0x404;
-            const int DirectoryDataLength = 0x400;
-            const int BranchCount = 0x25;
-
-            int payloadOffset = Align(RootOffset + BlockSize, 4);
+        // Use the same 62-way directory and linked sector layout as the two
+        // DM clients. A partial 0x404-byte sector with a 37-way directory is
+        // not a Dark Majesty archive and yields an empty native catalog.
+        private static void WriteDarkMajestyDat(string path, IReadOnlyList<(uint Id, byte[] Payload)> entries) {
+            bool cell = Path.GetFileName(path) == "cell.dat";
+            int sector = cell ? 256 : 1024;
+            const int root = 1024;
             using var ms = new MemoryStream();
             using var writer = new BinaryWriter(ms);
-
-            ms.SetLength(payloadOffset);
-            ms.Position = RootOffset;
-            writer.Write(0u); // single-block directory chain
-
-            byte[] directoryData = new byte[DirectoryDataLength];
-            using (var dirStream = new MemoryStream(directoryData))
-            using (var dirWriter = new BinaryWriter(dirStream)) {
-                for (int i = 0; i < BranchCount; i++) {
-                    dirWriter.Write(0u);
-                }
-
-                dirWriter.Write((uint)entries.Count);
-                int nextOffset = payloadOffset;
-                foreach (var (id, payload) in entries) {
-                    dirWriter.Write(id);
-                    dirWriter.Write((uint)nextOffset);
-                    dirWriter.Write((uint)payload.Length);
-                    nextOffset = Align(nextOffset + 4 + payload.Length, 4);
+            int SectorBytes(int size) => ((size + sector - 5) / (sector - 4)) * sector;
+            void WriteChain(int address, byte[] bytes) {
+                for (int i = 0; i < bytes.Length; i += sector - 4, address += sector) {
+                    ms.Position = address;
+                    writer.Write(bytes.Length - i > sector - 4 ? address + sector : 0);
+                    writer.Write(bytes, i, Math.Min(sector - 4, bytes.Length - i));
                 }
             }
-
-            writer.Write(directoryData);
-
-            foreach (var (_, payload) in entries) {
-                ms.Position = payloadOffset;
-                writer.Write(0u); // no continuation block
-                writer.Write(payload);
-                payloadOffset = Align(payloadOffset + 4 + payload.Length, 4);
-                ms.SetLength(Math.Max(ms.Length, payloadOffset));
+            byte[] directory = new byte[984];
+            int next = root + SectorBytes(directory.Length);
+            using (var dir = new BinaryWriter(new MemoryStream(directory))) {
+                dir.BaseStream.Position = 62 * 4;
+                dir.Write(entries.Count);
+                foreach (var (id, payload) in entries.OrderBy(e => e.Id)) {
+                    dir.Write(id);
+                    dir.Write(next);
+                    dir.Write(payload.Length);
+                    WriteChain(next, payload);
+                    next += SectorBytes(payload.Length);
+                }
             }
-
-            ms.Position = HeaderOffset;
+            WriteChain(root, directory);
+            ms.SetLength(next);
+            ms.Position = 0x12C;
             writer.Write(0x5442u);
-            writer.Write((uint)BlockSize);
-            writer.Write((uint)ms.Length);
-            writer.Write(iteration);
-            writer.Write(0u);
-            writer.Write(0u);
-            writer.Write(0u);
-            writer.Write((uint)RootOffset);
-
+            writer.Write(sector);
+            writer.Write(next);
+            writer.Write(cell ? 375 : 541);
+            ms.Position = 0x148;
+            writer.Write(root);
             File.WriteAllBytes(path, ms.ToArray());
         }
 
