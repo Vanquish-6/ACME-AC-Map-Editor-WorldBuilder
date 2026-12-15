@@ -1,3 +1,11 @@
+## ACME WorldBuilder 0.2.1
+
+### DAT export hotfix
+
+- Terrain and other retail edits can now export when the original world already lacked both records for the same dungeon starts and the character creation table is unchanged.
+- The export dialog warns about missing starts. Check the affected cell IDs in `worldbuilder_export_manifest.txt` before deploying. Characters using those starts may still fail to enter the world.
+- Export still stops if it drops a required starting landblock, dungeon LandBlockInfo or an existing starting EnvCell. Standalone validation and conversion checks remain strict.
+
 ## ACME WorldBuilder 0.2.0
 
 ### Dungeon building

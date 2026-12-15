@@ -13,6 +13,8 @@ public static class RetailClientDatExportValidator {
     static readonly byte[] EmptyTransactionPrefix = [0x00, 0x50, 0x4C, 0x00];
 
     public sealed class Options {
+        // Only a normal retail edit has an original, read-only project to compare with.
+        internal IDatReaderWriter? ProjectSource { get; init; }
         public LegacyDatExportPolicy? ExportPolicy { get; init; }
         public string? RetailSeedDirectory { get; init; }
         public bool RequireOverlayPortalRoot { get; init; }
@@ -30,6 +32,7 @@ public static class RetailClientDatExportValidator {
         var errors = new List<string>();
         var warnings = new List<string>();
         var info = new List<string>();
+        var inherited = new List<uint>();
 
         exportDirectory = Path.GetFullPath(exportDirectory);
         if (!Directory.Exists(exportDirectory)) {
@@ -87,7 +90,7 @@ public static class RetailClientDatExportValidator {
                 IndexCachingStrategy.OnDemand);
 
             ValidateRegion(reader, errors);
-            ValidateCharGen(reader, options, errors, warnings);
+            ValidateCharGen(reader, options, errors, warnings, inherited);
             ValidateLocalUi(reader, spec, options, errors);
             ValidatePayloads(exportDirectory, reader, errors);
         }
@@ -95,7 +98,7 @@ public static class RetailClientDatExportValidator {
             errors.Add($"Could not open export DATs: {ex.Message}");
         }
 
-        return BuildReport(errors, warnings, info);
+        return BuildReport(errors, warnings, info, inherited);
     }
 
     static void ValidateBTreeReadCompatibility(string exportDirectory, string datFile, List<string> errors) {
@@ -366,7 +369,8 @@ public static class RetailClientDatExportValidator {
         DefaultDatReaderWriter reader,
         Options options,
         List<string> errors,
-        List<string> warnings) {
+        List<string> warnings,
+        List<uint> inherited) {
         uint charGenId = LegacyDatRetailClientShellCollector.CharGenId;
         if (!reader.TryGet(charGenId, out CharGen? charGen) || charGen == null) {
             errors.Add($"client_portal.dat: CharGen 0x{charGenId:X8} is not readable (char_create)");
@@ -419,57 +423,97 @@ public static class RetailClientDatExportValidator {
             errors.Add($"CharGen shell: {unreadableSetup} heritage Setup id(s) not readable");
         }
 
-        ValidateCharGenSpawnReadiness(reader, charGen, errors, warnings);
+        var source = options.ExportPolicy == null && !options.RequireOverlayPortalRoot
+            ? options.ProjectSource : null;
+        ValidateCharGenSpawnReadiness(reader, charGen, source, errors, warnings, inherited);
     }
 
-    static void ValidateCharGenSpawnReadiness(
-        DefaultDatReaderWriter reader,
+    static bool HasUnchangedCharGen(IDatReaderWriter reader, IDatReaderWriter source) {
+        const uint id = LegacyDatRetailClientShellCollector.CharGenId;
+        return source is { Mode: DatProjectMode.Retail, CanWrite: false }
+            && source.TryGetFileBytes(DatArchive.Portal, id, out var original)
+            && original is { Length: > 0 }
+            && reader.TryGetFileBytes(DatArchive.Portal, id, out var exported)
+            && original.AsSpan().SequenceEqual(exported);
+    }
+
+    internal static void ValidateCharGenSpawnReadiness(
+        IDatReaderWriter reader,
         CharGen charGen,
+        IDatReaderWriter? source,
         List<string> errors,
-        List<string> warnings) {
+        List<string> warnings,
+        List<uint> inherited) {
         int plausible = 0;
         int missingLandBlock = 0;
         int missingOutdoorLbi = 0;
         int missingDungeonLbi = 0;
         int missingDungeonEnvCell = 0;
+        var lostCells = new List<uint>();
+        bool? sameCharGen = null;
+        HashSet<uint>? originalIds = null;
 
         foreach (var area in charGen.StartingAreas) {
             foreach (var location in area.Locations) {
-                if (!LegacyDatCharGenMapper.IsPlausibleSpawnCellId(location.CellId)) {
+                uint cell = location.CellId;
+                if (!LegacyDatCharGenMapper.IsPlausibleSpawnCellId(cell)) {
                     continue;
                 }
 
                 plausible++;
-
-                uint landBlockId = LegacyDatCharGenMapper.LandBlockFileIdForCell(location.CellId);
-                uint lbiId = LegacyDatCharGenMapper.LandBlockInfoFileIdForCell(location.CellId);
-                if (!reader.ContainsFile(DatArchive.Cell, landBlockId)
-                    && !reader.TryGet<LandBlock>(landBlockId, out _)) {
+                uint landBlockId = LegacyDatCharGenMapper.LandBlockFileIdForCell(cell);
+                uint lbiId = LegacyDatCharGenMapper.LandBlockInfoFileIdForCell(cell);
+                bool hasTerrain = reader.ContainsFile(DatArchive.Cell, landBlockId)
+                    || reader.TryGet<LandBlock>(landBlockId, out _);
+                if (!hasTerrain) {
                     missingLandBlock++;
                 }
 
-                ushort cellLow = (ushort)(location.CellId & 0xFFFF);
-                bool isDungeonSpawn = cellLow is not (>= 0x0001 and <= 0x0040) and not (0xFFFE or 0xFFFF);
+                bool hasInfo = reader.ContainsFile(DatArchive.Cell, lbiId)
+                    || reader.TryGet<LandBlockInfo>(lbiId, out _);
+                ushort low = (ushort)cell;
+                if (low is >= 1 and <= 0x40) {
+                    // Outdoor blocks without statics legitimately omit LandBlockInfo.
+                    if (!hasInfo) missingOutdoorLbi++;
+                    continue;
+                }
 
-                if (!reader.ContainsFile(DatArchive.Cell, lbiId)
-                    && !reader.TryGet<LandBlockInfo>(lbiId, out _)) {
-                    // LandBlockInfo is optional for outdoor landblocks (only present when the block
-                    // carries statics/buildings); DM wilderness spawn points legitimately lack it.
-                    // Dungeon spawns need the LBI for the interior cell table.
-                    if (isDungeonSpawn) {
-                        missingDungeonLbi++;
+                bool hasCell = reader.ContainsFile(DatArchive.Cell, cell)
+                    || reader.TryGet<EnvCell>(cell, out _);
+                if (hasInfo && hasCell) continue;
+
+                // Custom worlds may keep unused retail tutorial starts. Compare exact IDs,
+                // never totals. A changed CharGen or a partial loss must not get this exception.
+                if (source != null) {
+                    originalIds ??= source.ListFileIds(DatArchive.Cell).ToHashSet();
+                    if (hasTerrain && !hasInfo && !hasCell && low is >= 0x100 and < 0xFFFE
+                        && originalIds.Contains(landBlockId) && !originalIds.Contains(lbiId)
+                        && !originalIds.Contains(cell)
+                        && !source.ContainsFile(DatArchive.Cell, lbiId)
+                        && !source.ContainsFile(DatArchive.Cell, cell)
+                        && (sameCharGen ??= HasUnchangedCharGen(reader, source))) {
+                        inherited.Add(cell);
+                        continue;
                     }
-                    else {
-                        missingOutdoorLbi++;
+
+                    if (!hasCell && originalIds.Contains(cell)) {
+                        lostCells.Add(cell);
                     }
                 }
 
-                if (isDungeonSpawn
-                    && !reader.ContainsFile(DatArchive.Cell, location.CellId)
-                    && !reader.TryGet<EnvCell>(location.CellId, out _)) {
-                    missingDungeonEnvCell++;
-                }
+                if (!hasInfo) missingDungeonLbi++;
+                if (!hasCell) missingDungeonEnvCell++;
             }
+        }
+
+        if (inherited.Count > 0) {
+            warnings.Add($"CharGen spawns: {inherited.Count} dungeon starts already lacked LandBlockInfo and EnvCell in the source DATs. "
+                + "Verify these starts before using them: " + string.Join(", ", inherited.Select(id => $"0x{id:X8}")));
+        }
+
+        if (lostCells.Count > 0) {
+            errors.Add("CharGen spawns: export lost dungeon starting EnvCell records present in the source DATs: "
+                + string.Join(", ", lostCells.Select(id => $"0x{id:X8}")));
         }
 
         if (plausible == 0 && charGen.StartingAreas.Count > 0) {
@@ -576,8 +620,10 @@ public static class RetailClientDatExportValidator {
     static RetailClientDatValidationReport BuildReport(
         List<string> errors,
         List<string> warnings,
-        List<string> info) =>
+        List<string> info,
+        IReadOnlyList<uint>? inherited = null) =>
         new() {
+            InheritedMissingSpawnCells = inherited ?? Array.Empty<uint>(),
             Errors = errors,
             Warnings = warnings,
             Info = info,

@@ -264,9 +264,10 @@ namespace WorldBuilder.ViewModels {
 
                 progressDialogTask = DialogHost.Show(exportProgressDialog, "ExportDialogHost");
 
+                var exportWarnings = new List<string>();
                 await Task.Run(() => _project.ExportDats(ExportDirectory, PortalIteration, status => {
                     Avalonia.Threading.Dispatcher.UIThread.Post(() => exportStatusText.Text = status);
-                }));
+                }, exportWarnings.Add));
 
                 await CloseDialogHostSafeAsync(progressDialogTask);
                 progressDialogTask = null;
@@ -274,6 +275,9 @@ namespace WorldBuilder.ViewModels {
                 var successMsg = IsLegacyExport
                     ? "Legacy cell.dat and portal.dat exported."
                     : "DAT files exported successfully!";
+                foreach (string warning in exportWarnings) {
+                    successMsg += $"\n\nWarning: {warning}";
+                }
                 if (repoResult != null) {
                     if (repoResult.Error != null) {
                         successMsg += $"\n\nReposition warning: {repoResult.Error}";

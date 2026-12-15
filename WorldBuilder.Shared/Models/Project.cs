@@ -213,7 +213,8 @@ namespace WorldBuilder.Shared.Models {
         [JsonIgnore]
         public Action<string, IReadOnlyList<DungeonDocument>>? OnExportDungeonInstances { get; set; }
 
-        public bool ExportDats(string exportDirectory, int portalIteration, Action<string>? onProgress = null) {
+        public bool ExportDats(string exportDirectory, int portalIteration, Action<string>? onProgress = null,
+            Action<string>? onWarning = null) {
             if (!CanExportDats || DocumentManager == null)
                 throw new InvalidOperationException("Open a supported DAT project before exporting.");
             if (!HasFilesForMode(DatMode))
@@ -226,7 +227,7 @@ namespace WorldBuilder.Shared.Models {
             var afterPublish = new List<Action>();
             var success = DatMode == DatProjectMode.LegacyPreTod
                 ? ExportLegacyDats(batch.Stage, documents, afterPublish, exportDirectory, onProgress)
-                : ExportRetailDats(batch.Stage, documents, afterPublish, exportDirectory, portalIteration, onProgress);
+                : ExportRetailDats(batch.Stage, documents, afterPublish, exportDirectory, portalIteration, onProgress, onWarning);
             if (!success) throw new InvalidOperationException("DAT export was not completed.");
             onProgress?.Invoke("Publishing verified DAT files...");
             batch.Publish();
@@ -243,7 +244,8 @@ namespace WorldBuilder.Shared.Models {
         bool HasTextureEdits => CustomTextures.Entries.Any(e => e.Usage != CustomTextureUsage.UiRenderSurface);
 
         bool ExportRetailDats(string exportDirectory, Dictionary<string, BaseDocument> documents,
-            List<Action> afterPublish, string destination, int portalIteration, Action<string>? onProgress) {
+            List<Action> afterPublish, string destination, int portalIteration, Action<string>? onProgress,
+            Action<string>? onWarning) {
             // Copy base dats from project's base directory
             var datFiles = new[] {
                 "client_cell_1.dat", "client_portal.dat", "client_highres.dat", "client_local_English.dat"
@@ -647,6 +649,7 @@ namespace WorldBuilder.Shared.Models {
             var clientValidation = RetailClientDatExportValidator.Validate(
                 exportDirectory,
                 new RetailClientDatExportValidator.Options {
+                    ProjectSource = converted ? null : DatReaderWriter,
                     ExportPolicy = converted ? clientPolicy : null,
                     RetailSeedDirectory = retailSeedDirectory,
                     RequireOverlayPortalRoot =
@@ -674,12 +677,18 @@ namespace WorldBuilder.Shared.Models {
                 throw new InvalidDataException("Export verification failed. " + string.Join(" ",
                     checksumReport.Lines.Where(l => l.StartsWith("WARN:", StringComparison.Ordinal)).Take(5)));
 
-            if (File.Exists(exportManifestPath) || checksumReport.Lines.Count > 0) {
+            int missingStarts = clientValidation.InheritedMissingSpawnCells.Count;
+            if (File.Exists(exportManifestPath) || checksumReport.Lines.Count > 0 || missingStarts > 0) {
                 var manifest = new StringBuilder();
                 if (File.Exists(exportManifestPath))
                     manifest.Append(File.ReadAllText(exportManifestPath));
                 if (!manifest.ToString().EndsWith('\n'))
                     manifest.AppendLine();
+                if (missingStarts > 0) {
+                    manifest.AppendLine("[client_warnings]");
+                    foreach (string warning in clientValidation.Warnings)
+                        manifest.AppendLine(warning);
+                }
                 manifest.AppendLine("[checksum_validation]");
                 foreach (var line in checksumReport.Lines)
                     manifest.AppendLine(line);
@@ -687,6 +696,10 @@ namespace WorldBuilder.Shared.Models {
                 onProgress?.Invoke($"Updated export manifest with checksum results");
             }
 
+            if (missingStarts > 0) {
+                onWarning?.Invoke($"The original DATs were already missing {missingStarts} dungeon starting location(s). "
+                    + "Characters using these starts may fail to enter the world. Check worldbuilder_export_manifest.txt for cell IDs before deploying.");
+            }
             return true;
         }
 

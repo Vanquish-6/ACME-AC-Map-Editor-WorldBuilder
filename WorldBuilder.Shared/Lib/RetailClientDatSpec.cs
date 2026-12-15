@@ -109,6 +109,7 @@ public sealed class RetailClientDatIdBands {
 }
 
 public sealed class RetailClientDatValidationReport {
+    internal IReadOnlyList<uint> InheritedMissingSpawnCells { get; init; } = Array.Empty<uint>();
     public IReadOnlyList<string> Errors { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> Warnings { get; init; } = Array.Empty<string>();
     public IReadOnlyList<string> Info { get; init; } = Array.Empty<string>();
