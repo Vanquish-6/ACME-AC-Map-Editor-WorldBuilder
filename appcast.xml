@@ -5,6 +5,21 @@
     <description>Most recent changes with links to updates</description>
     <language>en</language>
     <item>
+      <title>ACME WorldBuilder 0.2.1</title>
+      <description>## ACME WorldBuilder 0.2.1
+
+### DAT export hotfix
+
+- Terrain and other retail edits can now export when the original world already lacked both records for the same dungeon starts and the character creation table is unchanged.
+- The export dialog warns about missing starts. Check the affected cell IDs in `worldbuilder_export_manifest.txt` before deploying. Characters using those starts may still fail to enter the world.
+- Export still stops if it drops a required starting landblock, dungeon LandBlockInfo or an existing starting EnvCell. Standalone validation and conversion checks remain strict.</description>
+      <pubDate>Tue, 15 Dec 2026 05:16:24 +00:00</pubDate>
+      <sparkle:version>0.2.1</sparkle:version>
+      <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
+      <sparkle:channel>stable</sparkle:channel>
+      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/v0.2.1/ACME-WorldBuilderInstall-0.2.1.exe" sparkle:version="0.2.1" sparkle:shortVersionString="0.2.1" length="24377774" sparkle:os="windows-x64" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="BDyuQsKCsoWcggnZi7PRzeqDIFV/Gj9hm3Eyv2hdveL7eXPkeCA1mlz/2M4KHDsFIpDiPwP9U132eZMkzJNQBg==" />
+    </item>
+    <item>
       <title>ACME WorldBuilder 0.2.1+1</title>
       <description>## Changes
 
@@ -13,43 +28,7 @@
       <sparkle:version>0.2.1+1</sparkle:version>
       <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
       <sparkle:channel>edge</sparkle:channel>
-      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/latest/ACME-WorldBuilderInstall-0.2.1%2B1.exe" sparkle:version="0.2.1+1" sparkle:shortVersionString="0.2.1" length="24377803" sparkle:os="windows-x64" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="/QIXOZBtra/lVNJwqH2G4N/COjQyEJuU4wCxq9bikMicV/DkSlYnU6dfpiW2DUuHBAIuOY/6datQ6tJ94FUCAQ==" />
-    </item>
-    <item>
-      <title>ACME WorldBuilder 0.2.0</title>
-      <description>## ACME WorldBuilder 0.2.0
-
-### Dungeon building
-
-- Start a blank dungeon and place a room while the full catalog loads. Show pieces restores the panel and clears old searches, Favorites and Fits filters.
-- Browse blueprints from the active DATs, preview a floor plan and choose whether to copy static objects.
-- Save connected rooms as reusable pieces. Preview generated layouts and try another seed before creating a dungeon.
-- Load the room catalog faster and reuse it when reopening the same DATs.
-
-### Landscapes and towns
-
-- Start with Temperate, Desert, Wetlands, Alpine or Volcanic terrain. Customize the terrain choices and save your own biomes.
-- Preview towns, buildings, decorations and roads. Set town size, spacing and a repeatable seed.
-- Keep existing objects by default and preserve terrain at the edge of your selection.
-
-### Models, textures and animations
-
-- Choose OBJ orientation, UV and material options. Split large meshes into parts under one Setup.
-- Preview texture changes, preserve supported alpha formats and check which terrain entries share an image.
-- Choose motion clips, edit them in Blender and import sampled poses. Animation imports use rigid parts in Setup order.
-
-### DAT editing and export
-
-- Preserve unchanged records, include edits from saved documents and check staged files before replacing an export.
-- Add and resize supported Dark Majesty records. Improve retail UI layout, text and motion table handling.
-- Fix crashes when reading certain retail string tables.
-
-Back up existing projects before exporting. Some legacy structures and compressed or indexed images still require a different target. Check new assets in a test client before distributing them.</description>
-      <pubDate>Mon, 14 Dec 2026 12:41:22 +00:00</pubDate>
-      <sparkle:version>0.2.0</sparkle:version>
-      <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
-      <sparkle:channel>stable</sparkle:channel>
-      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/v0.2.0/ACME-WorldBuilderInstall-0.2.0.exe" sparkle:version="0.2.0" sparkle:shortVersionString="0.2.0" length="24376082" sparkle:os="windows-x64" type="application/octet-stream" sparkle:criticalUpdate="false" sparkle:signature="2vsXsVUypSOeh7gsQ14M+eloIjeBwzUqabzWfwmV7lggh+4+dLkWnKECzgbHGtPqiwoaZ/iELeWfOfZ1YK+0CQ==" />
+      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/latest/ACME-WorldBuilderInstall-0.2.1%2B1.exe" sparkle:version="0.2.1+1" sparkle:shortVersionString="0.2.1" length="24377803" sparkle:os="windows-x64" type="application/octet-stream" sparkle:criticalUpdate="false" sparkle:signature="/QIXOZBtra/lVNJwqH2G4N/COjQyEJuU4wCxq9bikMicV/DkSlYnU6dfpiW2DUuHBAIuOY/6datQ6tJ94FUCAQ==" />
     </item>
   </channel>
 </rss>
