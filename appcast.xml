@@ -5,6 +5,21 @@
     <description>Most recent changes with links to updates</description>
     <language>en</language>
     <item>
+      <title>ACME WorldBuilder 0.2.2</title>
+      <description>## ACME WorldBuilder 0.2.2
+
+### Character creation and custom DAT exports
+
+- Open **Character → Review starts** to find missing locations by town and see which heritages use them. Replace broken rows with a verified cell and coordinates, or remove them when a valid start remains. Review the changes, apply them to the editor, then Save.
+- Coordinate edits now persist with the cell ID. Untouched positions retain their precision and facing. ACME protects referenced towns and keeps later heritage links aligned when an unused area is deleted.
+- Ordinary retail exports compare the portal index location with your project's original DAT. A custom index that stays in place no longer triggers the stock EOR warning. Strict overlay checks still use the reference seed.</description>
+      <pubDate>Tue, 15 Dec 2026 08:59:41 +00:00</pubDate>
+      <sparkle:version>0.2.2</sparkle:version>
+      <sparkle:shortVersionString>0.2.2</sparkle:shortVersionString>
+      <sparkle:channel>stable</sparkle:channel>
+      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/v0.2.2/ACME-WorldBuilderInstall-0.2.2.exe" sparkle:version="0.2.2" sparkle:shortVersionString="0.2.2" length="24399311" sparkle:os="windows-x64" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="OXu4d1pKNN/hJz8o0+LJ8PsC+1jYp5NCLXlR483DsB63ZXNDoNSci1xaKp5OxmI5TrF01EUe2wOd21w6HsOyCw==" />
+    </item>
+    <item>
       <title>ACME WorldBuilder 0.2.2+1</title>
       <description>## Changes
 
@@ -13,22 +28,7 @@
       <sparkle:version>0.2.2+1</sparkle:version>
       <sparkle:shortVersionString>0.2.2</sparkle:shortVersionString>
       <sparkle:channel>edge</sparkle:channel>
-      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/latest/ACME-WorldBuilderInstall-0.2.2%2B1.exe" sparkle:version="0.2.2+1" sparkle:shortVersionString="0.2.2" length="24399343" sparkle:os="windows-x64" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="0uBIAUW2oI9jWB6yM/YCPdpARMVPDIPsJA2go8X7wh+KfCYuIoa1V5DKmiM8/0Y5KIAmlIX+DMhcHTXl5Q45DA==" />
-    </item>
-    <item>
-      <title>ACME WorldBuilder 0.2.1</title>
-      <description>## ACME WorldBuilder 0.2.1
-
-### DAT export hotfix
-
-- Terrain and other retail edits can now export when the original world already lacked both records for the same dungeon starts and the character creation table is unchanged.
-- The export dialog warns about missing starts. Check the affected cell IDs in `worldbuilder_export_manifest.txt` before deploying. Characters using those starts may still fail to enter the world.
-- Export still stops if it drops a required starting landblock, dungeon LandBlockInfo or an existing starting EnvCell. Standalone validation and conversion checks remain strict.</description>
-      <pubDate>Tue, 15 Dec 2026 05:16:24 +00:00</pubDate>
-      <sparkle:version>0.2.1</sparkle:version>
-      <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
-      <sparkle:channel>stable</sparkle:channel>
-      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/v0.2.1/ACME-WorldBuilderInstall-0.2.1.exe" sparkle:version="0.2.1" sparkle:shortVersionString="0.2.1" length="24377774" sparkle:os="windows-x64" type="application/octet-stream" sparkle:criticalUpdate="false" sparkle:signature="BDyuQsKCsoWcggnZi7PRzeqDIFV/Gj9hm3Eyv2hdveL7eXPkeCA1mlz/2M4KHDsFIpDiPwP9U132eZMkzJNQBg==" />
+      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/latest/ACME-WorldBuilderInstall-0.2.2%2B1.exe" sparkle:version="0.2.2+1" sparkle:shortVersionString="0.2.2" length="24399343" sparkle:os="windows-x64" type="application/octet-stream" sparkle:criticalUpdate="false" sparkle:signature="0uBIAUW2oI9jWB6yM/YCPdpARMVPDIPsJA2go8X7wh+KfCYuIoa1V5DKmiM8/0Y5KIAmlIX+DMhcHTXl5Q45DA==" />
     </item>
   </channel>
 </rss>
