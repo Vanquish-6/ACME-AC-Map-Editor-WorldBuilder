@@ -5,6 +5,17 @@
     <description>Most recent changes with links to updates</description>
     <language>en</language>
     <item>
+      <title>ACME WorldBuilder 0.2.2+1</title>
+      <description>## Changes
+
+- Review and repair character starts and compare custom portal roots with the source ([91aa5c5](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/91aa5c52d4c7d895ba036985a4cec6c7e10689c8))</description>
+      <pubDate>Tue, 15 Dec 2026 08:57:34 +00:00</pubDate>
+      <sparkle:version>0.2.2+1</sparkle:version>
+      <sparkle:shortVersionString>0.2.2</sparkle:shortVersionString>
+      <sparkle:channel>edge</sparkle:channel>
+      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/latest/ACME-WorldBuilderInstall-0.2.2%2B1.exe" sparkle:version="0.2.2+1" sparkle:shortVersionString="0.2.2" length="24399343" sparkle:os="windows-x64" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="0uBIAUW2oI9jWB6yM/YCPdpARMVPDIPsJA2go8X7wh+KfCYuIoa1V5DKmiM8/0Y5KIAmlIX+DMhcHTXl5Q45DA==" />
+    </item>
+    <item>
       <title>ACME WorldBuilder 0.2.1</title>
       <description>## ACME WorldBuilder 0.2.1
 
@@ -17,18 +28,7 @@
       <sparkle:version>0.2.1</sparkle:version>
       <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
       <sparkle:channel>stable</sparkle:channel>
-      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/v0.2.1/ACME-WorldBuilderInstall-0.2.1.exe" sparkle:version="0.2.1" sparkle:shortVersionString="0.2.1" length="24377774" sparkle:os="windows-x64" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="BDyuQsKCsoWcggnZi7PRzeqDIFV/Gj9hm3Eyv2hdveL7eXPkeCA1mlz/2M4KHDsFIpDiPwP9U132eZMkzJNQBg==" />
-    </item>
-    <item>
-      <title>ACME WorldBuilder 0.2.1+1</title>
-      <description>## Changes
-
-- Compare missing dungeon starts with the original retail DATs on export ([949d779](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/949d779f6c154a9d78c61d23e2757ddd96e95110))</description>
-      <pubDate>Tue, 15 Dec 2026 05:13:47 +00:00</pubDate>
-      <sparkle:version>0.2.1+1</sparkle:version>
-      <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
-      <sparkle:channel>edge</sparkle:channel>
-      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/latest/ACME-WorldBuilderInstall-0.2.1%2B1.exe" sparkle:version="0.2.1+1" sparkle:shortVersionString="0.2.1" length="24377803" sparkle:os="windows-x64" type="application/octet-stream" sparkle:criticalUpdate="false" sparkle:signature="/QIXOZBtra/lVNJwqH2G4N/COjQyEJuU4wCxq9bikMicV/DkSlYnU6dfpiW2DUuHBAIuOY/6datQ6tJ94FUCAQ==" />
+      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/v0.2.1/ACME-WorldBuilderInstall-0.2.1.exe" sparkle:version="0.2.1" sparkle:shortVersionString="0.2.1" length="24377774" sparkle:os="windows-x64" type="application/octet-stream" sparkle:criticalUpdate="false" sparkle:signature="BDyuQsKCsoWcggnZi7PRzeqDIFV/Gj9hm3Eyv2hdveL7eXPkeCA1mlz/2M4KHDsFIpDiPwP9U132eZMkzJNQBg==" />
     </item>
   </channel>
 </rss>
