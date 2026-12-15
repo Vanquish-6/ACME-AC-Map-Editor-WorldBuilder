@@ -1,0 +1,99 @@
+<UserControl xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:vm="using:WorldBuilder.Editors.CharGen"
+             x:Class="WorldBuilder.Editors.CharGen.Views.StartCleanupView"
+             x:DataType="vm:StartCleanupViewModel">
+    <UserControl.Styles>
+        <Style Selector="TextBlock.caption">
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Foreground" Value="#BAAED3" />
+            <Setter Property="TextWrapping" Value="Wrap" />
+        </Style>
+        <Style Selector="TextBox">
+            <Setter Property="MinWidth" Value="48" />
+            <Setter Property="Padding" Value="6,4" />
+            <Setter Property="FontSize" Value="13" />
+        </Style>
+    </UserControl.Styles>
+    <Border Background="#1A1030" BorderBrush="#544070" BorderThickness="1" CornerRadius="10" Padding="20,16">
+        <Grid RowDefinitions="Auto,*,Auto,Auto">
+            <StackPanel Spacing="4" Margin="0,0,0,14">
+                <TextBlock Text="Review starting locations" FontSize="20" FontWeight="SemiBold" Foreground="#F0EBFA" />
+                <TextBlock Text="{Binding Summary}" Foreground="#D8D0EC" TextWrapping="Wrap" />
+            </StackPanel>
+            <Grid Grid.Row="1" ColumnDefinitions="210,16,*">
+                <Border Background="#120C22" CornerRadius="6" Padding="6">
+                    <ListBox ItemsSource="{Binding Areas}" SelectedItem="{Binding SelectedArea, Mode=TwoWay}"
+                             Background="Transparent" BorderThickness="0" ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.ItemTemplate>
+                            <DataTemplate x:CompileBindings="False">
+                                <StackPanel Margin="4,5" Spacing="3">
+                                    <TextBlock Text="{Binding AreaName}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" />
+                                    <StackPanel Orientation="Horizontal">
+                                        <TextBlock Classes="caption" Text="{Binding ValidCount}" />
+                                        <TextBlock Classes="caption" Text=" / " />
+                                        <TextBlock Classes="caption" Text="{Binding Total}" />
+                                        <TextBlock Classes="caption" Text=" valid" />
+                                    </StackPanel>
+                                </StackPanel>
+                            </DataTemplate>
+                        </ListBox.ItemTemplate>
+                    </ListBox>
+                </Border>
+                <ScrollViewer Grid.Column="2" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+                    <StackPanel Margin="0,0,12,4" Spacing="8">
+                        <TextBlock Text="{Binding SelectedArea.AreaName}" FontWeight="SemiBold" FontSize="17" />
+                        <TextBlock Text="{Binding Heritages}" Classes="caption" />
+                        <TextBlock Text="{Binding SelectionHint}" TextWrapping="Wrap" Foreground="#E0D8EF" />
+                        <StackPanel IsVisible="{Binding HasIssues}" Spacing="10">
+                            <Border Background="#120C22" CornerRadius="5" Padding="9">
+                                <ItemsControl ItemsSource="{Binding SelectedArea.Issues}">
+                                    <ItemsControl.ItemTemplate>
+                                        <DataTemplate x:CompileBindings="False">
+                                            <Grid ColumnDefinitions="108,*" Margin="0,3">
+                                                <TextBlock Text="{Binding CellId, StringFormat='0x{0:X8}'}"
+                                                           Foreground="#F1BE7D" FontFamily="Consolas" FontSize="13" />
+                                                <TextBlock Grid.Column="1" Classes="caption" Text="{Binding Reason}" />
+                                            </Grid>
+                                        </DataTemplate>
+                                    </ItemsControl.ItemTemplate>
+                                </ItemsControl>
+                            </Border>
+                            <TextBlock Text="Replace broken locations in this area" FontWeight="SemiBold" />
+                            <TextBlock Classes="caption" Text="Use a known spawn from your world. Each row keeps its original facing. ACME checks the project’s base DATs. Test interior placement in the game." />
+                            <Grid ColumnDefinitions="1.6*,*,*,*" RowDefinitions="Auto,Auto" DataContext="{Binding Destination}" x:DataType="vm:LocationViewModel">
+                                <TextBlock Classes="caption" Text="Full cell ID" />
+                                <TextBlock Classes="caption" Grid.Column="1" Text="X" />
+                                <TextBlock Classes="caption" Grid.Column="2" Text="Y" />
+                                <TextBlock Classes="caption" Grid.Column="3" Text="Z" />
+                                <TextBox Grid.Row="1" Margin="0,4,6,0" Text="{Binding CellId}" Watermark="0x…" />
+                                <TextBox Grid.Row="1" Grid.Column="1" Margin="0,4,6,0" Text="{Binding X}" />
+                                <TextBox Grid.Row="1" Grid.Column="2" Margin="0,4,6,0" Text="{Binding Y}" />
+                                <TextBox Grid.Row="1" Grid.Column="3" Margin="0,4,0,0" Text="{Binding Z}" />
+                            </Grid>
+                            <WrapPanel>
+                                <Button Content="Check and replace" Command="{Binding ReplaceCommand}" Margin="0,0,8,4" />
+                                <Button Content="Remove broken rows" Command="{Binding RemoveCommand}" Margin="0,0,0,4" />
+                            </WrapPanel>
+                        </StackPanel>
+                        <TextBlock IsVisible="{Binding HasChanges}" Text="Pending changes" FontWeight="SemiBold" Margin="0,6,0,0" />
+                        <ItemsControl ItemsSource="{Binding Changes}">
+                            <ItemsControl.ItemTemplate>
+                                <DataTemplate x:DataType="x:String">
+                                    <TextBlock Text="{Binding}" TextWrapping="Wrap" Foreground="#9BDDC3" Margin="0,0,0,3" />
+                                </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                        </ItemsControl>
+                        <TextBlock Classes="caption" Text="Resolve all broken locations to apply. Town order and heritage assignments stay the same." />
+                    </StackPanel>
+                </ScrollViewer>
+            </Grid>
+            <TextBlock Grid.Row="2" Text="{Binding Message}" TextWrapping="Wrap" Foreground="#FFBE84" Margin="0,8,0,0" />
+            <Grid Grid.Row="3" ColumnDefinitions="*,Auto,Auto" Margin="0,12,0,0">
+                <TextBlock Classes="caption" Text="Apply updates the editor. Use Save to keep the changes in your project." VerticalAlignment="Center" Margin="0,0,12,0" />
+                <Button Grid.Column="1" Content="Cancel" Command="{Binding CancelCommand}" Margin="0,0,10,0" />
+                <Button Grid.Column="2" Content="Apply to editor" Classes="primary" Command="{Binding ApplyCommand}" />
+            </Grid>
+        </Grid>
+    </Border>
+</UserControl>

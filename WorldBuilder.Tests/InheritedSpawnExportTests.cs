@@ -62,6 +62,67 @@ public sealed class InheritedSpawnExportTests {
         }
     }
 
+    [ClientDatRoundTripTests.Fixture("ACME_EOR_DAT")]
+    public async Task RepairAllTutorialStartsPreservesHeritagesAndCoordinatesAfterExport() {
+        var work = Directory.CreateTempSubdirectory("acme-repaired-spawns-");
+        try {
+            string path = Path.Combine(work.FullName, "spawns.wbproj");
+            string export = Path.Combine(work.FullName, "export");
+            var (brokenBytes, _) = CreateProjectWithMissingSpawns(path);
+            using var project = Project.FromDisk(path)!;
+            var reader = project.DatReaderWriter;
+            using var seed = new DefaultDatReaderWriter(System.Environment.GetEnvironmentVariable("ACME_EOR_DAT")!, DatAccessType.Read);
+            Assert.True(seed.TryGet<CharGen>(CharGenId, out var stock));
+            var draft = DatNativeRecords.Unpack<CharGen>(brokenBytes);
+            var expected = DatNativeRecords.Unpack<CharGen>(brokenBytes);
+
+            // Give each town one known working destination for all of its broken slots.
+            // Start with stale coordinates so changing only the cell ID cannot pass.
+            int repaired = 0;
+            for (int i = 0; i < draft.StartingAreas.Count; i++) {
+                var target = stock.StartingAreas[i].Locations.First();
+                if ((ushort)target.CellId != 0x01AD) continue;
+                Assert.Null(CharGenStartCleanup.Validate(reader, target.CellId, target.Frame.Origin));
+                foreach (var location in draft.StartingAreas[i].Locations)
+                    location.OriginArray = [11, 22, 33];
+                var preview = CharGenStartCleanup.Inspect(reader, draft, i);
+                Assert.Equal(5, preview.Issues.Count);
+                repaired += CharGenStartCleanup.Replace(reader, draft, preview, target.CellId, target.Frame.Origin);
+                foreach (var location in expected.StartingAreas[i].Locations) {
+                    location.CellId = target.CellId;
+                    location.OriginArray = target.OriginArray.ToArray();
+                }
+            }
+            Assert.Equal(20, repaired);
+
+            using var db = new DocumentDbContext(new DbContextOptionsBuilder<DocumentDbContext>()
+                .UseSqlite($"Data Source={project.DatabasePath};Pooling=False").Options);
+            await db.Database.EnsureCreatedAsync();
+            using var storage = new DocumentStorageService(db, NullLogger<DocumentStorageService>.Instance);
+            using var manager = new DocumentManager(storage, NullLogger<DocumentManager>.Instance) { Dats = reader };
+            project.DocumentManager = manager;
+            manager.SetCacheDirectory(Path.Combine(work.FullName, "cache"));
+            using var portal = new PortalDatDocument(NullLogger.Instance);
+            portal.SetEntry(CharGenId, draft);
+            await storage.CreateDocumentAsync(PortalDatDocument.DocumentId, portal.Type, portal.SaveToProjection());
+            var warnings = new List<string>();
+            Assert.True(project.ExportDats(export, reader.GetIteration(DatArchive.Portal), onWarning: warnings.Add));
+            Assert.Empty(warnings);
+
+            using var after = new DefaultDatReaderWriter(export, DatAccessType.Read);
+            Assert.True(after.TryGet<CharGen>(CharGenId, out var saved));
+            for (int i = 0; i < saved.StartingAreas.Count; i++)
+                Assert.Empty(CharGenStartCleanup.Inspect(after, saved, i).Issues);
+            // Exact packed data covers XYZ, headings, untouched outdoor starts and all heritage references.
+            Assert.Equal(DatNativeRecords.Pack(expected), DatNativeRecords.Pack(saved));
+            Assert.True(reader.TryGetFileBytes(DatArchive.Portal, CharGenId, out var original));
+            Assert.Equal(brokenBytes, original);
+        }
+        finally {
+            work.Delete(recursive: true);
+        }
+    }
+
     static (byte[] charGen, uint affectedCell) CreateProjectWithMissingSpawns(string path) {
         string source = System.Environment.GetEnvironmentVariable("ACME_EOR_DAT")!;
         string portalPath;

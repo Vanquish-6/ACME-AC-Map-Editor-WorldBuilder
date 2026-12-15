@@ -1,3 +1,11 @@
+## ACME WorldBuilder 0.2.2
+
+### Character creation and custom DAT exports
+
+- Open **Character → Review starts** to find missing locations by town and see which heritages use them. Replace broken rows with a verified cell and coordinates, or remove them when a valid start remains. Review the changes, apply them to the editor, then Save.
+- Coordinate edits now persist with the cell ID. Untouched positions retain their precision and facing. ACME protects referenced towns and keeps later heritage links aligned when an unused area is deleted.
+- Ordinary retail exports compare the portal index location with your project's original DAT. A custom index that stays in place no longer triggers the stock EOR warning. Strict overlay checks still use the reference seed.
+
 ## ACME WorldBuilder 0.2.1
 
 ### DAT export hotfix

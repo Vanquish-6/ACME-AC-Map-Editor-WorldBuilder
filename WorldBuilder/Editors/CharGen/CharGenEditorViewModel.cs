@@ -8,6 +8,8 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Globalization;
+using System.Numerics;
 using System.Threading.Tasks;
 using WorldBuilder.Editors.Dungeon;
 using WorldBuilder.Lib;
@@ -20,7 +22,6 @@ using WorldBuilder.ViewModels;
 namespace WorldBuilder.Editors.CharGen {
     public partial class CharGenEditorViewModel : ViewModelBase {
         private IDatReaderWriter? _dats;
-        private Project? _project;
         private PortalDatDocument? _portalDoc;
         private DatCharGen? _charGen;
         private const uint CharGenId = 0x0E000002;
@@ -31,6 +32,11 @@ namespace WorldBuilder.Editors.CharGen {
         [ObservableProperty] private HeritageDetailViewModel? _selectedDetail;
         [ObservableProperty] private ObservableCollection<StartingAreaViewModel> _startingAreas = new();
 
+        [ObservableProperty]
+        [NotifyPropertyChangedFor(nameof(IsReviewing))]
+        private StartCleanupViewModel? _cleanup;
+        public bool IsReviewing => Cleanup != null;
+
         public DungeonObjectBrowserViewModel? ObjectBrowser { get; private set; }
         public WorldBuilderSettings Settings { get; }
 
@@ -39,9 +45,19 @@ namespace WorldBuilder.Editors.CharGen {
         }
 
         internal void Init(Project project) {
-            _project = project;
-            _dats = project.DocumentManager.Dats;
-            _portalDoc = project.DocumentManager.GetOrCreateDocumentAsync<PortalDatDocument>(PortalDatDocument.DocumentId).Result;
+            Load(project.DocumentManager.Dats, project.DocumentManager
+                .GetOrCreateDocumentAsync<PortalDatDocument>(PortalDatDocument.DocumentId).Result);
+        }
+
+        public void Load(IDatReaderWriter dats, PortalDatDocument? portal) {
+            Cleanup = null;
+            SelectedHeritage = null;
+            SelectedDetail = null;
+            _charGen = null;
+            _dats = dats;
+            _portalDoc = portal;
+            StartingAreas.Clear();
+            HeritageGroups.Clear();
             LoadCharGen();
         }
 
@@ -56,14 +72,14 @@ namespace WorldBuilder.Editors.CharGen {
             if (_dats == null) return;
 
             if (_portalDoc != null && _portalDoc.TryGetEntry<DatCharGen>(CharGenId, out var docTable) && docTable != null) {
-                _charGen = docTable;
+                _charGen = DatNativeRecords.CloneMessagePack(docTable);
             }
             else if (!_dats.TryGet<DatCharGen>(CharGenId, out var datTable)) {
                 StatusText = "Failed to load CharGen from DAT";
                 return;
             }
             else {
-                _charGen = datTable;
+                _charGen = DatNativeRecords.CloneMessagePack(datTable);
             }
 
             RefreshHeritageList();
@@ -104,19 +120,52 @@ namespace WorldBuilder.Editors.CharGen {
             }
         }
 
+        // Both manual edits and the review dialog run on private copies. An invalid field or
+        // a cancelled review must never mutate an object in the project or DAT reader cache.
+        private DatCharGen CreateDraft() {
+            var draft = DatNativeRecords.CloneMessagePack(_charGen!);
+            draft.StartingAreas = StartingAreas.Select(a => a.BuildArea()).ToList();
+            if (SelectedDetail != null && draft.HeritageGroups.TryGetValue(SelectedDetail.HeritageId, out var group))
+                SelectedDetail.ApplyTo(group);
+            return draft;
+        }
+
+        [RelayCommand]
+        private void ReviewStarts() {
+            if (_charGen == null || _dats == null || IsReviewing) return;
+            try {
+                Cleanup = new StartCleanupViewModel(_dats, CreateDraft(), result => {
+                    Cleanup = null;
+                    if (result == null) return;
+                    _charGen.StartingAreas = result.StartingAreas;
+                    RefreshStartingAreas();
+                    StatusText = "Starting locations updated in the editor. Save to keep these changes in your project.";
+                });
+            }
+            catch (Exception ex) {
+                StatusText = $"Cannot review starting locations. {ex.Message}";
+            }
+        }
+
         [RelayCommand]
         private void Save() {
-            if (_charGen == null || _portalDoc == null) return;
+            if (_charGen == null || _portalDoc == null || _dats == null || IsReviewing) return;
 
-            if (SelectedDetail != null && _charGen.HeritageGroups.TryGetValue(SelectedDetail.HeritageId, out var group)) {
-                SelectedDetail.ApplyTo(group);
+            try {
+                var draft = CreateDraft();
+                if (CharGenStartCleanup.CheckForSave(_dats, draft) is string problem) {
+                    StatusText = $"{problem} Check Review starts before saving.";
+                    return;
+                }
+                var workingCopy = DatNativeRecords.CloneMessagePack(draft);
+                _portalDoc.SetEntry(CharGenId, draft);
+                _charGen = workingCopy;
+                RefreshStartingAreas();
             }
-
-            foreach (var areaVm in StartingAreas) {
-                areaVm.ApplyTo();
+            catch (Exception ex) {
+                StatusText = $"Cannot save character creation. {ex.Message}";
+                return;
             }
-
-            _portalDoc.SetEntry(CharGenId, _charGen);
 
             if (SelectedDetail != null) {
                 int idx = -1;
@@ -158,11 +207,9 @@ namespace WorldBuilder.Editors.CharGen {
             var id = SelectedDetail.HeritageId;
             if (!_charGen.HeritageGroups.Remove(id)) return;
 
-            _portalDoc.SetEntry(CharGenId, _charGen);
-
             SelectedDetail = null;
             RefreshHeritageList();
-            StatusText = $"Deleted heritage #{id}. Use File > Export to write DATs.";
+            StatusText = $"Removed heritage #{id} in the editor. Save to keep the change.";
         }
 
         [RelayCommand]
@@ -171,7 +218,7 @@ namespace WorldBuilder.Editors.CharGen {
 
             var area = new StartingArea { Name = "New Area" };
             _charGen.StartingAreas.Add(area);
-            RefreshStartingAreas();
+            StartingAreas.Add(new StartingAreaViewModel(area));
             StatusText = $"Added new starting area. Remember to Save.";
         }
 
@@ -179,13 +226,42 @@ namespace WorldBuilder.Editors.CharGen {
         private void RemoveStartingArea(StartingAreaViewModel? areaVm) {
             if (areaVm == null || _charGen == null || _portalDoc == null) return;
 
-            var backing = areaVm.BackingArea;
-            if (!_charGen.StartingAreas.Remove(backing)) return;
+            int index = StartingAreas.IndexOf(areaVm);
+            if (index < 0) return;
+            if (!TryRemoveArea(_charGen, index, out string reason)) {
+                StatusText = reason;
+                return;
+            }
+            StartingAreas.RemoveAt(index);
+            StatusText = "Removed starting area in the editor. Save to keep the change.";
+        }
 
-            _portalDoc.SetEntry(CharGenId, _charGen);
+        private static bool TryRemoveArea(DatCharGen table, int index, out string reason) {
+            reason = "";
+            if ((uint)index >= (uint)table.StartingAreas.Count || table.StartingAreas.Count == 1) {
+                reason = "Keep at least one starting area.";
+                return false;
+            }
+            foreach (var heritage in table.HeritageGroups.Values) {
+                if (heritage.PrimaryStartAreas.Contains(index) || heritage.SecondaryStartAreas.Contains(index)) {
+                    reason = $"{heritage.Name} uses this area. Use Review starts to replace missing locations.";
+                    return false;
+                }
+            }
 
-            RefreshStartingAreas();
-            StatusText = "Removed starting area. Use File > Export to write DATs.";
+            // Removing an unreferenced area still shifts every subsequent numeric reference.
+            foreach (var group in table.HeritageGroups.Values) {
+                Shift(group.PrimaryStartAreas);
+                Shift(group.SecondaryStartAreas);
+            }
+            table.StartingAreas.RemoveAt(index);
+            return true;
+
+            void Shift(List<int> ids) {
+                for (int i = 0; i < ids.Count; i++) {
+                    if (ids[i] > index) ids[i]--;
+                }
+            }
         }
     }
 
@@ -376,15 +452,11 @@ namespace WorldBuilder.Editors.CharGen {
     }
 
     public partial class StartingAreaViewModel : ObservableObject {
-        private readonly StartingArea _area;
-
         [ObservableProperty] private string _name;
         [ObservableProperty] private ObservableCollection<LocationViewModel> _locations = new();
-        public int LocationCount => _area.Locations.Count;
-        public StartingArea BackingArea => _area;
+        public int LocationCount => Locations.Count;
 
         public StartingAreaViewModel(StartingArea area) {
-            _area = area;
             try { _name = area.Name?.ToString() ?? "(unnamed)"; }
             catch { _name = "(unnamed)"; }
 
@@ -402,24 +474,34 @@ namespace WorldBuilder.Editors.CharGen {
                     Orientation = System.Numerics.Quaternion.Identity
                 }
             };
-            _area.Locations.Add(pos);
             Locations.Add(new LocationViewModel(pos));
             OnPropertyChanged(nameof(LocationCount));
+            RemoveLocationCommand.NotifyCanExecuteChanged();
         }
 
-        [RelayCommand]
+        private bool CanRemoveLocation(LocationViewModel? loc) => loc != null && Locations.Count > 1;
+
+        [RelayCommand(CanExecute = nameof(CanRemoveLocation))]
         private void RemoveLocation(LocationViewModel? loc) {
-            if (loc == null) return;
-            _area.Locations.Remove(loc.BackingPosition);
+            if (loc == null || !CanRemoveLocation(loc)) return;
             Locations.Remove(loc);
             OnPropertyChanged(nameof(LocationCount));
+            RemoveLocationCommand.NotifyCanExecuteChanged();
         }
 
-        public void ApplyTo() {
-            _area.Name = Name;
-            foreach (var loc in Locations) {
-                loc.ApplyTo();
+        public StartingArea BuildArea() {
+            var area = new StartingArea { Name = Name };
+            for (int i = 0; i < Locations.Count; i++) {
+                var loc = Locations[i];
+                if (!loc.TryRead(out uint id, out var origin, out string error))
+                    throw new FormatException($"{Name}, location {i + 1}. {error}");
+                area.Locations.Add(new Position {
+                    CellId = id,
+                    OriginArray = DatFrames.From(origin),
+                    OrientationArray = loc.BackingPosition.OrientationArray.ToArray()
+                });
             }
+            return area;
         }
     }
 
@@ -436,17 +518,32 @@ namespace WorldBuilder.Editors.CharGen {
         public LocationViewModel(Position pos) {
             _pos = pos;
             _cellId = $"0x{pos.CellId:X8}";
-            _x = pos.Frame.Origin.X.ToString("F2");
-            _y = pos.Frame.Origin.Y.ToString("F2");
-            _z = pos.Frame.Origin.Z.ToString("F2");
+            var origin = pos.Frame.Origin;
+            _x = origin.X.ToString("R", CultureInfo.InvariantCulture);
+            _y = origin.Y.ToString("R", CultureInfo.InvariantCulture);
+            _z = origin.Z.ToString("R", CultureInfo.InvariantCulture);
         }
 
-        public void ApplyTo() {
-            if (uint.TryParse(_cellId.Replace("0x", ""), System.Globalization.NumberStyles.HexNumber, null, out var cid))
-                _pos.CellId = cid;
-            if (float.TryParse(_x, out var fx)) _pos.Frame.Origin = new System.Numerics.Vector3(fx, _pos.Frame.Origin.Y, _pos.Frame.Origin.Z);
-            if (float.TryParse(_y, out var fy)) _pos.Frame.Origin = new System.Numerics.Vector3(_pos.Frame.Origin.X, fy, _pos.Frame.Origin.Z);
-            if (float.TryParse(_z, out var fz)) _pos.Frame.Origin = new System.Numerics.Vector3(_pos.Frame.Origin.X, _pos.Frame.Origin.Y, fz);
+        public bool TryRead(out uint id, out Vector3 origin, out string error) {
+            string hex = CellId.Trim();
+            if (hex.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) hex = hex[2..];
+            origin = default;
+            if (!uint.TryParse(hex, NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out id)) {
+                error = "Enter a hexadecimal cell ID, for example 0x860201AD.";
+                return false;
+            }
+            if (!TryCoordinate(X, out float x) || !TryCoordinate(Y, out float y) || !TryCoordinate(Z, out float z)) {
+                error = "Enter finite numbers for X, Y and Z.";
+                return false;
+            }
+            origin = new Vector3(x, y, z);
+            error = "";
+            return true;
         }
+
+        private static bool TryCoordinate(string text, out float value) =>
+            (float.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value)
+             || float.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value))
+            && float.IsFinite(value);
     }
 }

@@ -68,7 +68,8 @@
         </Style>
     </UserControl.Styles>
 
-    <DockPanel>
+    <Grid>
+    <DockPanel IsEnabled="{Binding !IsReviewing}">
         <!-- Toolbar -->
         <Border DockPanel.Dock="Top" Background="#120c22" BorderBrush="#2a1d42" BorderThickness="0,0,0,1" Padding="4,2">
             <DockPanel>
@@ -80,8 +81,11 @@
                     <Border Width="1" Background="#2a1d42" Margin="4,2" />
                     <Button Classes="toolbar-btn" Content="+ Starting Area" Command="{Binding AddStartingAreaCommand}" />
                     <Border Width="1" Background="#2a1d42" Margin="4,2" />
-                    <TextBlock Text="{Binding StatusText}" VerticalAlignment="Center" FontSize="12" Foreground="#a89bbe" />
+                    <Button Classes="sm-btn" Content="Review starts" Command="{Binding ReviewStartsCommand}"
+                            ToolTip.Tip="Find missing starting locations and review replacements by town" />
                 </StackPanel>
+                <TextBlock Text="{Binding StatusText}" Margin="10,2,4,2" TextWrapping="Wrap"
+                           VerticalAlignment="Center" FontSize="12" Foreground="#d8d0ec" />
             </DockPanel>
         </Border>
 
@@ -90,7 +94,7 @@
                                   Title="Character creation"
                                   Body="Heritage groups and starting towns for new characters. Pick a heritage, edit its looks and starting areas, then Save." />
 
-        <Grid ColumnDefinitions="320,1,*">
+        <Grid ColumnDefinitions="362,1,*">
             <!-- Left panel: Heritage list + Starting Areas -->
             <DockPanel Grid.Column="0" Background="#1a1030">
                 <!-- Starting Areas section at bottom -->
@@ -123,7 +127,7 @@
                                                              Padding="0" MinHeight="20" />
                                                 </DockPanel>
                                                 <!-- Locations -->
-                                                <ItemsControl ItemsSource="{Binding Locations}">
+                                                <ItemsControl ItemsSource="{Binding Locations}" x:Name="AreaLocations">
                                                     <ItemsControl.ItemTemplate>
                                                         <DataTemplate>
                                                             <StackPanel Orientation="Horizontal" Spacing="4" Margin="8,1,0,1">
@@ -139,6 +143,9 @@
                                                                 <TextBox Text="{Binding Z}" Width="55" FontSize="11"
                                                                          Padding="3,1" MinHeight="20"
                                                                          ToolTip.Tip="Z position" />
+                                                                <Button Classes="sm-btn" Content="−" Padding="5,0"
+                                                                        Command="{Binding #AreaLocations.DataContext.RemoveLocationCommand}"
+                                                                        CommandParameter="{Binding}" ToolTip.Tip="Remove this location from the draft" />
                                                             </StackPanel>
                                                         </DataTemplate>
                                                     </ItemsControl.ItemTemplate>
@@ -368,4 +375,8 @@
             </Grid>
         </Grid>
     </DockPanel>
+    <Border IsVisible="{Binding IsReviewing}" Background="#BF090611" Padding="18">
+        <cgviews:StartCleanupView DataContext="{Binding Cleanup}" MaxWidth="960" MaxHeight="690" />
+    </Border>
+    </Grid>
 </UserControl>

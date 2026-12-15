@@ -135,7 +135,6 @@ public static class RetailClientDatExportValidator {
         List<string> errors,
         List<string> warnings,
         List<string> info) {
-        var fingerprints = spec.ReferenceSeed?.Fingerprints;
         foreach (string datFile in new[] { "client_portal.dat", "client_cell_1.dat", "client_local_English.dat" }) {
             string path = Path.Combine(exportDirectory, datFile);
             if (!TryReadHeader(path, out int magic, out int blockSize, out int root)) {
@@ -149,21 +148,41 @@ public static class RetailClientDatExportValidator {
 
             info.Add($"{datFile}: block={blockSize} root=0x{root:X}");
 
-            if (fingerprints != null
-                && fingerprints.TryGetValue(datFile, out RetailClientDatFileFingerprint? fingerprint)
-                && !string.IsNullOrWhiteSpace(fingerprint.BtreeRoot)) {
-                uint expectedRoot = RetailClientDatSpec.ParseHexId(fingerprint.BtreeRoot);
-                if (datFile == "client_portal.dat" && root != (int)expectedRoot) {
-                    string message =
-                        $"{datFile}: portal B-tree root 0x{root:X} differs from reference seed {fingerprint.BtreeRoot} (overlay exports should match)";
-                    if (options.RequireOverlayPortalRoot) {
-                        errors.Add(message);
-                    }
-                    else {
-                        warnings.Add(message);
-                    }
+            if (datFile == "client_portal.dat") {
+                ValidatePortalRoot(root, spec, options, errors, warnings);
+            }
+        }
+    }
+
+    internal static void ValidatePortalRoot(int root, RetailClientDatSpec spec, Options options,
+        List<string> errors, List<string> warnings) {
+        const string portal = "client_portal.dat";
+        // Repacked archives can store their catalog at a different offset. For edits,
+        // compare against the actual project and leave structural checks independent.
+        if (options.ExportPolicy == null && !options.RequireOverlayPortalRoot
+            && options.ProjectSource is { Mode: DatProjectMode.Retail, CanWrite: false } source) {
+            try {
+                if (!TryReadHeader(Path.Combine(source.DatDirectory, portal), out int magic, out _, out int original)
+                    || magic != ExpectedMagic || original == 0) {
+                    warnings.Add($"{portal}: cannot compare B-tree root 0x{root:X} with the project source header.");
+                }
+                else if (root != original) {
+                    warnings.Add($"{portal}: B-tree root moved from 0x{original:X} in the project source to 0x{root:X} in the export. "
+                        + "This can happen when the catalog is rebuilt.");
                 }
             }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) {
+                warnings.Add($"{portal}: cannot read the project source header to compare B-tree roots. {ex.Message}");
+            }
+            return;
+        }
+
+        if (spec.ReferenceSeed?.Fingerprints.TryGetValue(portal, out var fingerprint) == true
+            && !string.IsNullOrWhiteSpace(fingerprint.BtreeRoot)
+            && (uint)root != RetailClientDatSpec.ParseHexId(fingerprint.BtreeRoot)) {
+            string message = $"{portal}: portal B-tree root 0x{root:X} differs from reference seed {fingerprint.BtreeRoot} (overlay exports should match)";
+            if (options.RequireOverlayPortalRoot) errors.Add(message);
+            else warnings.Add(message);
         }
     }
 
@@ -425,6 +444,12 @@ public static class RetailClientDatExportValidator {
 
         var source = options.ExportPolicy == null && !options.RequireOverlayPortalRoot
             ? options.ProjectSource : null;
+        // The user may edit dungeon records in the same export. Recheck replacement
+        // destinations against the staged world, even if the original DATs had valid cells.
+        if (source != null && !HasUnchangedCharGen(reader, source)
+            && CharGenStartCleanup.CheckForSave(reader, charGen) is string problem) {
+            errors.Add($"Edited CharGen starts: {problem}");
+        }
         ValidateCharGenSpawnReadiness(reader, charGen, source, errors, warnings, inherited);
     }
 
