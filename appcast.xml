@@ -5,6 +5,17 @@
     <description>Most recent changes with links to updates</description>
     <language>en</language>
     <item>
+      <title>ACME WorldBuilder 0.2.1+1</title>
+      <description>## Changes
+
+- Compare missing dungeon starts with the original retail DATs on export ([949d779](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/949d779f6c154a9d78c61d23e2757ddd96e95110))</description>
+      <pubDate>Tue, 15 Dec 2026 05:13:47 +00:00</pubDate>
+      <sparkle:version>0.2.1+1</sparkle:version>
+      <sparkle:shortVersionString>0.2.1</sparkle:shortVersionString>
+      <sparkle:channel>edge</sparkle:channel>
+      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/latest/ACME-WorldBuilderInstall-0.2.1%2B1.exe" sparkle:version="0.2.1+1" sparkle:shortVersionString="0.2.1" length="24377803" sparkle:os="windows-x64" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="/QIXOZBtra/lVNJwqH2G4N/COjQyEJuU4wCxq9bikMicV/DkSlYnU6dfpiW2DUuHBAIuOY/6datQ6tJ94FUCAQ==" />
+    </item>
+    <item>
       <title>ACME WorldBuilder 0.2.0</title>
       <description>## ACME WorldBuilder 0.2.0
 
@@ -38,23 +49,7 @@ Back up existing projects before exporting. Some legacy structures and compresse
       <sparkle:version>0.2.0</sparkle:version>
       <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
       <sparkle:channel>stable</sparkle:channel>
-      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/v0.2.0/ACME-WorldBuilderInstall-0.2.0.exe" sparkle:version="0.2.0" sparkle:shortVersionString="0.2.0" length="24376082" sparkle:os="windows-x64" type="application/x-msdos-program" sparkle:criticalUpdate="false" sparkle:signature="2vsXsVUypSOeh7gsQ14M+eloIjeBwzUqabzWfwmV7lggh+4+dLkWnKECzgbHGtPqiwoaZ/iELeWfOfZ1YK+0CQ==" />
-    </item>
-    <item>
-      <title>ACME WorldBuilder 0.2.0+6</title>
-      <description>## Changes
-
-- Build ACME installers on Ubuntu 24.04 without modifying runner system files ([f20737b](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/f20737b801058c41f36926eb0d6fa71eddaa5fea))
-- Release ACME WorldBuilder 0.2.0 with installer notes and signed updater support ([38c7e4f](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/38c7e4f20aecdbf3deaaf2ef10f776c3db9f2cce))
-- Improve OBJ and texture imports and add Blender animation round trips ([f8abae2](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/f8abae247fa1085a36c72d7aad473d1b3d5edacc))
-- Save custom biomes and preview towns, buildings and roads before placement ([34192ed](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/34192edb0c64283e9d9d165907dfe385a69fcda1))
-- Show starter pieces during dungeon scans and preview reusable blueprints ([7982ac0](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/7982ac0e8a6b3266e6cbc7d9a2209a6c3c9ec345))
-- Preserve EOR and Dark Majesty DAT records and verify exports before replacing files ([db50454](https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/commit/db5045471472376843dc2f3a02a0c946d8ea8913))</description>
-      <pubDate>Mon, 14 Dec 2026 12:40:14 +00:00</pubDate>
-      <sparkle:version>0.2.0+6</sparkle:version>
-      <sparkle:shortVersionString>0.2.0</sparkle:shortVersionString>
-      <sparkle:channel>edge</sparkle:channel>
-      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/latest/ACME-WorldBuilderInstall-0.2.0%2B6.exe" sparkle:version="0.2.0+6" sparkle:shortVersionString="0.2.0" length="24376124" sparkle:os="windows-x64" type="application/octet-stream" sparkle:criticalUpdate="false" sparkle:signature="x+VL9yRA5vtvZvRY2HHqttN2Id5ZhBB8dTmOPha7CsAfBnJqGK63ODzvFng6/IygdYvPm6FL602sL8OF511UBQ==" />
+      <enclosure url="https://github.com/Vanquish-6/ACME-AC-Map-Editor-WorldBuilder/releases/download/v0.2.0/ACME-WorldBuilderInstall-0.2.0.exe" sparkle:version="0.2.0" sparkle:shortVersionString="0.2.0" length="24376082" sparkle:os="windows-x64" type="application/octet-stream" sparkle:criticalUpdate="false" sparkle:signature="2vsXsVUypSOeh7gsQ14M+eloIjeBwzUqabzWfwmV7lggh+4+dLkWnKECzgbHGtPqiwoaZ/iELeWfOfZ1YK+0CQ==" />
     </item>
   </channel>
 </rss>
